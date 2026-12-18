@@ -21,6 +21,10 @@ else
     CC=(xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0)
     CMAKE_TARGET=(-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0)
 fi
+if [ "${HENGE_SKIP_RESTORE_REBUILD:-0}" = "1" ] && [ -s "$BUILD/libhengerestore.a" ]; then
+    ls -la "$BUILD/libhengerestore.a"
+    exit 0
+fi
 OUT="$BUILD/restore"
 DEPS="$BUILD/deps"
 SDK="$(xcrun --sdk $SDKNAME --show-sdk-path)"
