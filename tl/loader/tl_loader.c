@@ -2756,8 +2756,9 @@ typedef struct { uint8_t *at; size_t len; } TlRoomUse;
 static TlRoomUse g_room_used[32];
 static int g_room_nused;
 static uint8_t *g_room_pools; /* where the first 32 GB block went: the next 16 GB block overlaps it */
-/* Never-used tops of the big blocks (PartitionAlloc's second pool, Oilpan's cage), for small reservations once the
-   held room is full: their owners use them from the bottom, and reach their top half only past 8 GB. */
+/* Never-used top of Oilpan's cage (0x7e..0x80), for small reservations once the held room is full: Oilpan uses its
+   upper cage from 0x7c upward, while PartitionAlloc's [0x70..0x78) pool must stay clean because BackupRefPtr (raw_ptr<T>)
+   aborts in slot_address_and_size.cc for any non-PartitionAlloc mapping inside its 32 GB BRP pool. */
 #define TL_MAX_SPARE_USED 4096
 static TlRoomUse g_room_spare[4];
 static int g_room_nspare;
@@ -2956,10 +2957,7 @@ static void *room_place_prot(size_t len, int prot) {
         for (uint8_t *c = first; c + len <= hi && !at; c += align) {
             if (room_held(c, len) && room_unused(c, len)) {
                 at = map = c;
-                if (!g_room_pools) {
-                    g_room_pools = c;
-                    if (g_room_nspare < 4) g_room_spare[g_room_nspare++] = (TlRoomUse){c + len * 3 / 4, len / 4};
-                }
+                if (!g_room_pools) g_room_pools = c;
                 room_use(c, len);
             } else if (room_held(c + len / 2, len / 2) && room_unused(c + len / 2, len / 2)) {
                 at = c, map = c + len / 2, maplen = len / 2; /* only the upper half: the lower stays for others */
@@ -3130,7 +3128,19 @@ static kern_return_t rt_vm_map(vm_map_t map, vm_address_t *addr, vm_size_t size,
         tl_log("refused a %llu GB VM map (TL_MAX_MAP_GB)", (unsigned long long)(size >> 30));
         return KERN_NO_SPACE;
     }
+    vm_address_t orig_addr = addr ? *addr : 0;
     kern_return_t kr = vm_map(map, addr, size, mask, flags, obj, off, copy, cur, max_prot, inh);
+    if (kr == KERN_NO_SPACE && map == mach_task_self() && (flags & VM_FLAGS_ANYWHERE) && addr && orig_addr != 0) {
+        vm_address_t zero = 0;
+        kr = vm_map(map, &zero, size, mask, flags, obj, off, copy, cur, max_prot, inh);
+        if (kr == KERN_SUCCESS) {
+            *addr = zero;
+            static int retry_n;
+            if (retry_n++ < 16)
+                tl_log("vm_map retried without hint %p -> %p (%.1f KB)", (void *)orig_addr, (void *)zero, (double)size / 1024.0);
+            return KERN_SUCCESS;
+        }
+    }
     if (kr == KERN_NO_SPACE && map == mach_task_self() && (flags & VM_FLAGS_ANYWHERE) && g_host && g_host->high_rooms && size > 0) {
         size_t alen = ((size_t)size + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
         uint8_t *c = spare_alloc(alen, spare_align_for_mask(mask), (uintptr_t)mask);
@@ -3140,9 +3150,11 @@ static kern_return_t rt_vm_map(vm_map_t map, vm_address_t *addr, vm_size_t size,
                 int fflags = (flags & ~VM_FLAGS_ANYWHERE) | VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE;
                 kr = vm_map(map, &fixed, size, 0, fflags, obj, off, copy, cur, max_prot, inh);
                 if (kr == KERN_SUCCESS) {
-                    *addr = fixed;
+                    if (addr) *addr = fixed;
                     static int n;
-                    if (n++ < 16) tl_log("vm_map rescued %.1f KB at %p in spare room", (double)size / 1024.0, (void *)fixed);
+                    if (n++ < 16)
+                        tl_log("vm_map rescued %.1f KB at %p in spare room (orig addr=%p mask=%#llx flags=%#x)",
+                               (double)size / 1024.0, (void *)fixed, (void *)orig_addr, (unsigned long long)mask, (unsigned int)flags);
                     return KERN_SUCCESS;
                 }
             }
@@ -3158,7 +3170,16 @@ static kern_return_t rt_vm_allocate(vm_map_t map, vm_address_t *addr, vm_size_t 
         tl_log("refused a %llu GB VM allocation (TL_MAX_MAP_GB)", (unsigned long long)(size >> 30));
         return KERN_NO_SPACE;
     }
+    vm_address_t orig_addr = addr ? *addr : 0;
     kern_return_t kr = vm_allocate(map, addr, size, flags);
+    if (kr == KERN_NO_SPACE && map == mach_task_self() && (flags & VM_FLAGS_ANYWHERE) && addr && orig_addr != 0) {
+        vm_address_t zero = 0;
+        kr = vm_allocate(map, &zero, size, flags);
+        if (kr == KERN_SUCCESS) {
+            *addr = zero;
+            return KERN_SUCCESS;
+        }
+    }
     if (kr == KERN_NO_SPACE && map == mach_task_self() && (flags & VM_FLAGS_ANYWHERE) && g_host && g_host->high_rooms && size > 0) {
         size_t alen = ((size_t)size + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
         uint8_t *c = spare_alloc(alen, TL_PAGE, 0);
@@ -3166,7 +3187,7 @@ static kern_return_t rt_vm_allocate(vm_map_t map, vm_address_t *addr, vm_size_t 
             if (room_still_held(c, alen)) {
                 void *mr = mmap(c, alen, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
                 if (mr == c) {
-                    *addr = (vm_address_t)c;
+                    if (addr) *addr = (vm_address_t)c;
                     static int n;
                     if (n++ < 16) tl_log("vm_allocate rescued %.1f KB at %p in spare room", (double)size / 1024.0, (void *)c);
                     return KERN_SUCCESS;
@@ -3181,7 +3202,16 @@ static kern_return_t rt_vm_allocate(vm_map_t map, vm_address_t *addr, vm_size_t 
 static kern_return_t rt_vm_remap(vm_map_t map, vm_address_t *target_addr, vm_size_t size, vm_address_t mask, int flags,
                                  vm_map_t src_task, vm_address_t src_addr, boolean_t copy, vm_prot_t *cur,
                                  vm_prot_t *max_prot, vm_inherit_t inh) {
+    vm_address_t orig_addr = target_addr ? *target_addr : 0;
     kern_return_t kr = vm_remap(map, target_addr, size, mask, flags, src_task, src_addr, copy, cur, max_prot, inh);
+    if (kr == KERN_NO_SPACE && map == mach_task_self() && (flags & VM_FLAGS_ANYWHERE) && target_addr && orig_addr != 0) {
+        vm_address_t zero = 0;
+        kr = vm_remap(map, &zero, size, mask, flags, src_task, src_addr, copy, cur, max_prot, inh);
+        if (kr == KERN_SUCCESS) {
+            *target_addr = zero;
+            return KERN_SUCCESS;
+        }
+    }
     if (kr == KERN_NO_SPACE && map == mach_task_self() && (flags & VM_FLAGS_ANYWHERE) && g_host && g_host->high_rooms && size > 0) {
         size_t alen = ((size_t)size + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
         uint8_t *c = spare_alloc(alen, spare_align_for_mask(mask), (uintptr_t)mask);
@@ -3191,7 +3221,7 @@ static kern_return_t rt_vm_remap(vm_map_t map, vm_address_t *target_addr, vm_siz
                 int fflags = (flags & ~VM_FLAGS_ANYWHERE) | VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE;
                 kr = vm_remap(map, &fixed, size, 0, fflags, src_task, src_addr, copy, cur, max_prot, inh);
                 if (kr == KERN_SUCCESS) {
-                    *target_addr = fixed;
+                    if (target_addr) *target_addr = fixed;
                     static int n;
                     if (n++ < 16) tl_log("vm_remap rescued %.1f KB at %p in spare room", (double)size / 1024.0, (void *)fixed);
                     return KERN_SUCCESS;
