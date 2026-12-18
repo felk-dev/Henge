@@ -58,6 +58,7 @@ double henge_tl_app_screen_height(void);
 void henge_tl_app_mouse(int type, double x, double y, int clicks, unsigned long flags);
 void henge_tl_app_scroll(double x, double y, double dx, double dy, int phase);
 void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsigned long flags);
+void henge_tl_app_key_sync(int down, unsigned short keycode, const char *chars, unsigned long flags);
 /* IME composition / direct text insertion into the active AppKit NSTextInputClient (Korean/CJK). */
 void henge_tl_app_insert_text(const char *utf8);
 void henge_tl_app_set_marked_text(const char *utf8, int sel_loc, int sel_len);

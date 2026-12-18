@@ -432,10 +432,13 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
     private var kdObserver: NSObjectProtocol?
 
     private var isInternalUpdate = false
+    private var editDepth = 0
+    private var deferredSyncScheduled = false
     private var lastCommitted = " "
     private var lastMarked = ""
     private var lastMarkedSel = NSRange(location: 0, length: 0)
     private var imePassedKeys: Set<UIKeyboardHIDUsage> = []
+    private var syncPressedKeys: Set<UIKeyboardHIDUsage> = []
 
     init() {
         super.init(frame: CGRect(x: 8, y: 8, width: 1, height: 18), textContainer: nil)
@@ -492,32 +495,53 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool { false }
     override var keyCommands: [UIKeyCommand]? { nil }
 
-    func textViewDidChange(_ textView: UITextView) { syncState() }
-    func textViewDidChangeSelection(_ textView: UITextView) { syncState() }
+    private func performTextEdit(_ body: () -> Void) {
+        editDepth += 1
+        body()
+        editDepth -= 1
+        if editDepth == 0 { syncState() }
+    }
+
+    private func scheduleDeferredSync() {
+        guard !deferredSyncScheduled else { return }
+        deferredSyncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.deferredSyncScheduled else { return }
+            self.deferredSyncScheduled = false
+            self.syncState()
+        }
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        if !isInternalUpdate && editDepth == 0 { scheduleDeferredSync() }
+    }
+
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        if !isInternalUpdate && editDepth == 0 && markedTextRange != nil { scheduleDeferredSync() }
+    }
 
     override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
-        super.setMarkedText(markedText, selectedRange: selectedRange)
-        syncState()
+        performTextEdit { super.setMarkedText(markedText, selectedRange: selectedRange) }
     }
 
     override func setAttributedMarkedText(_ markedText: NSAttributedString?, selectedRange: NSRange) {
-        super.setAttributedMarkedText(markedText, selectedRange: selectedRange)
-        syncState()
+        performTextEdit { super.setAttributedMarkedText(markedText, selectedRange: selectedRange) }
     }
 
     override func unmarkText() {
-        super.unmarkText()
-        syncState()
+        performTextEdit { super.unmarkText() }
     }
 
     override func insertText(_ text: String) {
-        super.insertText(text)
-        syncState()
+        performTextEdit { super.insertText(text) }
     }
 
     override func deleteBackward() {
-        super.deleteBackward()
-        syncState()
+        performTextEdit { super.deleteBackward() }
+    }
+
+    override func replace(_ range: UITextRange, withText text: String) {
+        performTextEdit { super.replace(range, withText: text) }
     }
 
     func commitAndReset() {
@@ -569,7 +593,8 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
     }
 
     private func syncState() {
-        guard !isInternalUpdate else { return }
+        guard !isInternalUpdate && editDepth == 0 else { return }
+        deferredSyncScheduled = false
         let (newCommitted, newMarked, newMarkedSel) = currentState()
         if newCommitted == lastCommitted && newMarked == lastMarked && newMarkedSel == lastMarkedSel {
             return
@@ -636,6 +661,13 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
                 selectedRange = NSRange(location: (trimmed as NSString).length, length: 0)
                 lastCommitted = trimmed
                 isInternalUpdate = false
+            } else {
+                let endLoc = ((text ?? "") as NSString).length
+                if selectedRange.location != endLoc || selectedRange.length != 0 {
+                    isInternalUpdate = true
+                    selectedRange = NSRange(location: endLoc, length: 0)
+                    isInternalUpdate = false
+                }
             }
         }
     }
@@ -674,8 +706,8 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
 
     static func sendKey(_ code: UInt16, _ chars: String, flags: UInt = 0) {
         chars.withCString { c in
-            henge_tl_app_key(1, code, c, flags)
-            henge_tl_app_key(0, code, c, flags)
+            henge_tl_app_key_sync(1, code, c, flags)
+            henge_tl_app_key_sync(0, code, c, flags)
         }
     }
 
@@ -708,11 +740,13 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
                         rest.insert(p)
                     } else {
                         commitAndReset()
-                        henge_tl_app_key(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+                        syncPressedKeys.insert(k.keyCode)
+                        henge_tl_app_key_sync(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
                     }
                 } else {
                     resetShadowBufferIfNeeded()
-                    henge_tl_app_key(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+                    syncPressedKeys.insert(k.keyCode)
+                    henge_tl_app_key_sync(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
                 }
             } else {
                 imePassedKeys.insert(k.keyCode)
@@ -730,7 +764,11 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
                 rest.insert(p)
                 continue
             }
-            henge_tl_app_key(0, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            if syncPressedKeys.remove(k.keyCode) != nil {
+                henge_tl_app_key_sync(0, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            } else {
+                henge_tl_app_key(0, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            }
         }
         return rest
     }

@@ -631,6 +631,29 @@ HENGE_EXPORT bool henge_ios_jit_reserve_bottom(size_t end)
     return ok;
 }
 
+HENGE_EXPORT size_t henge_ios_jit_trim_tail(size_t keep_bytes)
+{
+    keep_bytes = (keep_bytes + 0x3FFFull) & ~(size_t)0x3FFFull;
+    pthread_mutex_lock(&henge_share_lock);
+    if (!henge_prewarmed.rw_addr || !henge_prewarmed.rx_addr || henge_qemu_top != 0 ||
+        keep_bytes < henge_runtime_high || keep_bytes >= henge_prewarmed.size) {
+        pthread_mutex_unlock(&henge_share_lock);
+        return 0;
+    }
+    size_t freed = henge_prewarmed.size - keep_bytes;
+    uint8_t *rw_tail = henge_prewarmed.rw_addr + keep_bytes;
+    uint8_t *rx_tail = henge_prewarmed.rx_addr + keep_bytes;
+    henge_prewarmed.size = keep_bytes;
+    pthread_mutex_unlock(&henge_share_lock);
+    kern_return_t kr_rw = vm_deallocate(mach_task_self(), (vm_address_t)rw_tail, (vm_size_t)freed);
+    kern_return_t kr_rx = vm_deallocate(mach_task_self(), (vm_address_t)rx_tail, (vm_size_t)freed);
+    HENGE_LOG("trimmed %.1f MiB unused JIT tail (kept %.1f MiB): rw=%s rx=%s",
+              (double)freed / (1024.0 * 1024.0), (double)keep_bytes / (1024.0 * 1024.0),
+              mach_error_string(kr_rw), mach_error_string(kr_rx));
+    henge_ios_jit_log_footprint("after-tl-trim");
+    return freed;
+}
+
 HengeDualMapping henge_ios_jit_allocate(size_t bytes)
 {
     henge_ios_release_high_hold(); /* QEMU is starting: the room is the Mac's */
@@ -1002,6 +1025,7 @@ int henge_ios_take_high_room(void **base, size_t *bytes) { (void)base, (void)byt
 bool henge_ios_jit_prewarm(size_t bytes) { (void)bytes; return false; }
 bool henge_ios_jit_prewarm_self(size_t bytes) { (void)bytes; return false; }
 bool henge_ios_jit_reserve_bottom(size_t end) { (void)end; return true; }
+size_t henge_ios_jit_trim_tail(size_t keep_bytes) { (void)keep_bytes; return 0; }
 void henge_ios_jit_release(HengeDualMapping *m) { (void)m; }
 void henge_ios_jit_detach(void) {}
 bool henge_ios_jit_is_available(void) { return false; }

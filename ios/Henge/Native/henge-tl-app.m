@@ -250,6 +250,13 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
         /* The app's code sees its bundle as the main bundle; Henge keeps its own (tl_bundle.m). */
         if (tl_adopt_main_bundle(app_path)) fprintf(stderr, "henge: tl: %s has no bundle identifier\n", app_path);
         g_args = arguments_for(g_app, @(info.executable));
+        if ([g_args containsObject:@"--single-process"]) {
+            size_t keep_host = (host.used + ((size_t)192 << 20) + 0x3FFFull) & ~(size_t)0x3FFFull;
+            if (keep_host < host.size) {
+                host.size = keep_host;
+                henge_ios_jit_trim_tail(keep + keep_host);
+            }
+        }
         fprintf(stderr, "henge: tl: loaded %zu MB at %p\n", tl_image_size(g_exe) >> 20, tl_image_base(g_exe));
         return 0;
     }
@@ -453,18 +460,27 @@ void henge_tl_app_unmark_text(void) {
         ((void (*)(id, SEL))objc_msgSend)(client, sel);
 }
 
-void henge_tl_app_backspace_sync(void) {
+void henge_tl_app_key_sync(int down, unsigned short keycode, const char *chars, unsigned long flags) {
     NSWindow *w = NSApp.keyWindow ?: shown().lastObject;
     if (!w || !NSApp) return;
     @autoreleasepool {
         NSPoint loc = [w mouseLocationOutsideOfEventStream];
-        NSEvent *down = [[NSEvent hk_eventWithType:NSEventTypeKeyDown window:w location:loc modifiers:0 clickCount:0 button:0]
-            hk_withKeyCode:51 characters:@"\x7f" unmodified:@"\x7f" repeat:NO];
-        NSEvent *up = [[NSEvent hk_eventWithType:NSEventTypeKeyUp window:w location:loc modifiers:0 clickCount:0 button:0]
-            hk_withKeyCode:51 characters:@"\x7f" unmodified:@"\x7f" repeat:NO];
-        if (down) [NSApp sendEvent:down];
-        if (up) [NSApp sendEvent:up];
+        NSString *c = chars ? [NSString stringWithUTF8String:chars] : @"";
+        if (!c) c = @"";
+        NSEvent *ev = [[NSEvent hk_eventWithType:(down ? NSEventTypeKeyDown : NSEventTypeKeyUp)
+                                          window:w
+                                        location:loc
+                                       modifiers:(NSEventModifierFlags)flags
+                                      clickCount:0
+                                          button:0]
+            hk_withKeyCode:keycode characters:c unmodified:c repeat:NO];
+        if (ev) [NSApp sendEvent:ev];
     }
+}
+
+void henge_tl_app_backspace_sync(void) {
+    henge_tl_app_key_sync(1, 51, "\x7f", 0);
+    henge_tl_app_key_sync(0, 51, "\x7f", 0);
 }
 
 /* ---- the menu bar's menus, for MacScreenView's menu button ---- */

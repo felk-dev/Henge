@@ -98,6 +98,9 @@ HENGE_EXPORT bool henge_ios_jit_prewarm_self(size_t bytes);
  */
 HENGE_EXPORT bool henge_ios_jit_reserve_bottom(size_t end);
 
+/* Release the unused upper portion [keep_bytes, size) of the dual-mapped region to reclaim OS VA and physical RAM. */
+HENGE_EXPORT size_t henge_ios_jit_trim_tail(size_t keep_bytes);
+
 /* Release a mapping obtained from henge_ios_jit_allocate(). */
 void henge_ios_jit_release(HengeDualMapping *m);
 
