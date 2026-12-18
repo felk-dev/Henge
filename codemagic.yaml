@@ -4,7 +4,7 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
-      xcode: latest
+      xcode: 26
       vars:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -170,6 +170,13 @@ workflows:
         script: |
           set -euxo pipefail
           cd "$CM_BUILD_DIR"
-          zsh ios/scripts/package_ipa.sh
+          if ! zsh ios/scripts/package_ipa.sh; then
+            if [ -f ios/build/DerivedData.buildlog ]; then
+              echo "=== Tail of DerivedData.buildlog ===" >&2
+              tail -n 100 ios/build/DerivedData.buildlog >&2
+            fi
+            exit 1
+          fi
     artifacts:
       - Henge.ipa
+      - ios/build/DerivedData.buildlog
