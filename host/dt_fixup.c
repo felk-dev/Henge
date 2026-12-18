@@ -4,10 +4,14 @@
 #include "dt_fixup.h"
 
 #include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +32,8 @@
 static uint8_t *ram;
 static uint64_t ram_size, ram_base;
 static char want_name[32], want_model[32];
+static char want_board_up[16], want_board_lo[16];
+static int use_mincore;
 /* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
    applies to the machine it was set for and no other. */
 static HvPlatformId id_pending, identity;
@@ -259,8 +265,6 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         if (size > avail - off) return 0;
         uint32_t taken = size;
         if (apply && memchr(name, 0, 32)) {
-            char board_up[16], board_lo[16];
-            board_for_model(want_model, board_up, sizeof board_up, board_lo, sizeof board_lo);
             /* target-type and /chosen product-type properties hold the model identifier
                macOS 27's System Information and auth daemons read ("Model Identifier"). */
             if (want_model[0] && (!strcmp(name, "target-type") || (depth == 0 && !strcmp(name, "model")) ||
@@ -270,11 +274,11 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
                                        : replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_model[0] && (!strcmp(name, "target-sub-type") || !strcmp(name, "tagt") ||
                                        !strcmp(name, "unique-model")))
-                *changed += patch_real ? replace_identity(p + off, size, name, board_up, &taken, 0)
-                                       : replace(p + off, size, "VMA2MACOSAP", board_up);
+                *changed += patch_real ? replace_identity(p + off, size, name, want_board_up, &taken, 0)
+                                       : replace(p + off, size, "VMA2MACOSAP", want_board_up);
             else if (want_model[0] && !strcmp(name, "tatp"))
-                *changed += patch_real ? replace_identity(p + off, size, name, board_lo, &taken, 0)
-                                       : replace(p + off, size, "vma2macos", board_lo);
+                *changed += patch_real ? replace_identity(p + off, size, name, want_board_lo, &taken, 0)
+                                       : replace(p + off, size, "vma2macos", want_board_lo);
             else if (depth == 0 && want_model[0] && !strcmp(name, "compatible"))
                 *changed += replace_compatible(p + off, size, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
@@ -510,6 +514,8 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     ram_size = size;
     ram_base = base;
     want_name[0] = want_model[0] = 0;
+    want_board_up[0] = want_board_lo[0] = 0;
+    use_mincore = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
     /* The identity set for this machine, or none. One shot: a later start does not inherit it. */
@@ -543,6 +549,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the model slot; leaving it\n", model_id);
         else snprintf(want_model, sizeof want_model, "%s", model_id);
     }
+    board_for_model(want_model, want_board_up, sizeof want_board_up, want_board_lo, sizeof want_board_lo);
     active = want_name[0] || want_model[0] || have_identity;
     if (active) {
         started = now();
@@ -550,6 +557,10 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
                 want_name[0] ? want_name : "-", want_model[0] ? want_model : "-");
     }
     return active;
+}
+
+void hv_dt_fixup_set_sparse_scan(int on) {
+    use_mincore = on ? 1 : 0;
 }
 
 /* Patch an ADT, measuring it first so a value can grow within `room` bytes of root (0: only the
@@ -706,40 +717,104 @@ static int looks_like_tree(const uint8_t *b, uint64_t avail) {
     return nprop > 0 && nprop <= 4096 && nchild <= 4096;
 }
 
-static void find_boot_args_tree(void) {
-    if (have_final) return;
-    for (uint64_t off = 0; off + 0x1000 <= ram_size; off += 0x4000) {
-        const uint64_t *q = (const uint64_t *)(ram + off);
-        const uint16_t *h = (const uint16_t *)(ram + off);
-        if (h[0] < 2 || h[0] > 3 || h[1] < 1 || h[1] > 3) continue; /* revision, version */
-        if (q[1] >> 40 != 0xfffffe || q[2] < ram_base || q[2] >= ram_base + ram_size || q[3] == 0 || q[3] > ram_size)
-            continue;
-        if (ba_logged < 3) {
-            ba_logged++;
-            uint64_t pa = dt_phys(q[12], q[1], q[2]);
-            fprintf(stderr, "hengevm: device tree: boot_args at RAM +%llx: virt_base=%llx phys_base=%llx devtree=%llx -> phys %llx, len %u\n",
-                    (unsigned long long)off, (unsigned long long)q[1], (unsigned long long)q[2],
-                    (unsigned long long)q[12], (unsigned long long)pa, (uint32_t)q[13]);
-            if (pa >= ram_base && pa - ram_base + 16 <= ram_size) {
-                const uint8_t *d = ram + (pa - ram_base);
-                fprintf(stderr, "hengevm: device tree:   bytes at the tree: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+/* Iterate contiguous ranges of guest RAM pages that have been touched (resident or paged out),
+   skipping untouched zero pages on anonymous/no-footprint mappings so scanning 4-8 GB never
+   faults gigabytes of zeros during boot. Falls back to [from, limit) on small/unaligned/file-backed RAM. */
+static int next_touched_run(uint64_t from, uint64_t limit, uint64_t *out_start, uint64_t *out_end) {
+    if (from >= limit || !atomic_load(&active)) return 0;
+    size_t hp = (size_t)getpagesize();
+    if (!use_mincore || ram_size < (4ull << 20) || hp < 4096 || hp > 65536 || ((uintptr_t)ram & (hp - 1)) != 0) {
+        *out_start = from;
+        *out_end = limit;
+        return 1;
+    }
+    enum { MC_CHUNK = 4u << 20 };
+    char vec[MC_CHUNK / 4096];
+    uint64_t aligned_limit = limit & ~(uint64_t)(hp - 1);
+    uint64_t run_start = 0, run_end = 0;
+    int in_run = 0;
+    uint64_t chunk_start = from & ~(uint64_t)(hp - 1);
+    while (chunk_start < aligned_limit) {
+        if (!atomic_load(&active)) return 0;
+        uint64_t chunk_end = chunk_start + MC_CHUNK;
+        if (chunk_end > aligned_limit) chunk_end = aligned_limit;
+        size_t len = (size_t)(chunk_end - chunk_start);
+        if (mincore((void *)(ram + chunk_start), len, vec) != 0) {
+            *out_start = in_run ? run_start : from;
+            *out_end = limit;
+            return 1;
+        }
+        size_t npages = len / hp;
+        for (size_t k = 0; k < npages; k++) {
+            uint64_t p0 = chunk_start + (uint64_t)k * hp;
+            uint64_t p1 = p0 + hp;
+            if (p1 <= from) continue;
+            int touched = (vec[k] & (MINCORE_INCORE | MINCORE_PAGED_OUT)) != 0;
+            if (touched) {
+                if (!in_run) {
+                    run_start = p0 < from ? from : p0;
+                    in_run = 1;
+                }
+                run_end = p1 > limit ? limit : p1;
+            } else if (in_run) {
+                *out_start = run_start;
+                *out_end = run_end;
+                return 1;
             }
         }
-        const uint64_t cand[2] = {q[12], q[11]};
-        const uint32_t clen[2] = {(uint32_t)q[13], (uint32_t)q[12]};
-        for (int c = 0; c < 2; c++) {
-            uint64_t dt_pa = dt_phys(cand[c], q[1], q[2]);
-            uint32_t dt_len = clen[c];
-            if (dt_pa < ram_base || dt_pa - ram_base + 40 > ram_size || dt_len < 40 || dt_len > (1u << 20) ||
-                dt_pa - ram_base + dt_len > ram_size) continue;
-            uint64_t dt_off = dt_pa - ram_base;
-            if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) {
-                if (c == 0) { /* the length field patch_final republishs after a grow */
-                    final_len_off = off + 104;
-                    have_final_len_off = 1;
+        chunk_start = chunk_end;
+    }
+    if (aligned_limit < limit) {
+        if (!in_run) run_start = aligned_limit < from ? from : aligned_limit;
+        run_end = limit;
+        in_run = 1;
+    }
+    if (in_run) {
+        *out_start = run_start;
+        *out_end = run_end;
+        return 1;
+    }
+    return 0;
+}
+
+static void find_boot_args_tree(void) {
+    if (have_final) return;
+    uint64_t cur = 0, rstart = 0, rend = 0;
+    while (next_touched_run(cur, ram_size, &rstart, &rend)) {
+        cur = rend;
+        for (uint64_t off = (rstart + 0x3fff) & ~0x3fffull; off + 0x1000 <= rend; off += 0x4000) {
+            const uint64_t *q = (const uint64_t *)(ram + off);
+            const uint16_t *h = (const uint16_t *)(ram + off);
+            if (h[0] < 2 || h[0] > 3 || h[1] < 1 || h[1] > 3) continue; /* revision, version */
+            if (q[1] >> 40 != 0xfffffe || q[2] < ram_base || q[2] >= ram_base + ram_size || q[3] == 0 || q[3] > ram_size)
+                continue;
+            if (ba_logged < 3) {
+                ba_logged++;
+                uint64_t pa = dt_phys(q[12], q[1], q[2]);
+                fprintf(stderr, "hengevm: device tree: boot_args at RAM +%llx: virt_base=%llx phys_base=%llx devtree=%llx -> phys %llx, len %u\n",
+                        (unsigned long long)off, (unsigned long long)q[1], (unsigned long long)q[2],
+                        (unsigned long long)q[12], (unsigned long long)pa, (uint32_t)q[13]);
+                if (pa >= ram_base && pa - ram_base + 16 <= ram_size) {
+                    const uint8_t *d = ram + (pa - ram_base);
+                    fprintf(stderr, "hengevm: device tree:   bytes at the tree: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
                 }
-                return;
+            }
+            const uint64_t cand[2] = {q[12], q[11]};
+            const uint32_t clen[2] = {(uint32_t)q[13], (uint32_t)q[12]};
+            for (int c = 0; c < 2; c++) {
+                uint64_t dt_pa = dt_phys(cand[c], q[1], q[2]);
+                uint32_t dt_len = clen[c];
+                if (dt_pa < ram_base || dt_pa - ram_base + 40 > ram_size || dt_len < 40 || dt_len > (1u << 20) ||
+                    dt_pa - ram_base + dt_len > ram_size) continue;
+                uint64_t dt_off = dt_pa - ram_base;
+                if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) {
+                    if (c == 0) { /* the length field patch_final republishs after a grow */
+                        final_len_off = off + 104;
+                        have_final_len_off = 1;
+                    }
+                    return;
+                }
             }
         }
     }
@@ -852,31 +927,35 @@ static void find_by_property(void) {
     if (t - property_scan_at < 1) return; /* the scan repeats; this need not run on each pass */
     property_scan_at = t;
     static const char marker[] = "serial-number";
-    uint64_t pos = 0;
+    uint64_t cur = 0, rstart = 0, rend = 0;
     int hits = 0;
     /* Every copy in RAM, not the first: iBoot's template precedes the tree it builds
        the final one from, and patching the template alone left the guest with the
        firmware's eight-character serial and stock target-type written in afterwards
        (Sonoma's garbled serial; macOS 27's VirtualMac2,1 model identifier). Copies
        already tracked or held need no search, so their hits are skipped. */
-    while (pos + sizeof marker <= ram_size && hits < 64) {
-        const uint8_t *hit = memmem(ram + pos, ram_size - pos, marker, sizeof marker);
-        if (!hit) break;
-        uint64_t hoff = (uint64_t)(hit - ram);
-        pos = hoff + sizeof marker;
-        hits++;
-        if (in_tracked_adt(hoff)) continue;
-        if (have_final && hoff >= final_off && hoff < final_off + final_span) continue;
-        int tracked_fdt = 0;
-        for (int i = 0; i < ntracked; i++) {
-            uint64_t tr = tracked[i];
-            if (tr + 40 <= ram_size && is_dtb(ram + tr, ram_size - tr) &&
-                hoff >= tr && hoff < tr + be32(ram + tr + 4))
-                tracked_fdt = 1;
+    while (hits < 64 && next_touched_run(cur, ram_size, &rstart, &rend)) {
+        cur = rend;
+        uint64_t pos = rstart;
+        while (pos + sizeof marker <= rend && hits < 64) {
+            const uint8_t *hit = memmem(ram + pos, (size_t)(rend - pos), marker, sizeof marker);
+            if (!hit) break;
+            uint64_t hoff = (uint64_t)(hit - ram);
+            pos = hoff + sizeof marker;
+            hits++;
+            if (in_tracked_adt(hoff)) continue;
+            if (have_final && hoff >= final_off && hoff < final_off + final_span) continue;
+            int tracked_fdt = 0;
+            for (int i = 0; i < ntracked; i++) {
+                uint64_t tr = tracked[i];
+                if (tr + 40 <= ram_size && is_dtb(ram + tr, ram_size - tr) &&
+                    hoff >= tr && hoff < tr + be32(ram + tr + 4))
+                    tracked_fdt = 1;
+            }
+            if (tracked_fdt) continue;
+            patch_fdt_containing(hoff);
+            patch_adt_containing_prop(hoff);
         }
-        if (tracked_fdt) continue;
-        patch_fdt_containing(hoff);
-        patch_adt_containing_prop(hoff);
     }
 }
 
@@ -885,37 +964,41 @@ static void find_by_string(void) {
        iBoot built (or its template), and those are the ones a later finalization
        overwrites. The anchors below skip what patch_final already owns. */
     size_t nlen = strlen(STOCK_NAME) + 1; /* the property value, NUL included */
-    uint64_t pos = 0;
+    uint64_t cur = 0, rstart = 0, rend = 0;
     int hits = 0;
-    while (pos + nlen <= ram_size) {
-        const uint8_t *hit = memmem(ram + pos, ram_size - pos, STOCK_NAME, nlen);
-        if (!hit) break;
-        uint64_t hoff = (uint64_t)(hit - ram);
-        string_hits++;
-        if (hits < 3)
-            fprintf(stderr, "hengevm: device tree: product-name string at RAM +%llx\n", (unsigned long long)hoff);
-        hits++;
-        /* The tree's magic precedes the string; walk back to the nearest valid
-           header whose span reaches the string. */
-        uint64_t floor = hoff > (1u << 20) ? hoff - (1u << 20) : 0;
-        int found = 0;
-        for (uint64_t b = hoff & ~3ull; b > floor; b -= 4) {
-            const uint8_t *c = ram + b;
-            if (c[0] != 0xd0 || c[1] != 0x0d || c[2] != 0xfe || c[3] != 0xed) continue;
-            if (!is_dtb(c, ram_size - b) || b + be32(c + 4) <= hoff) continue;
-            fprintf(stderr, "hengevm: device tree: the string sits in a tree at RAM +%llx (%u bytes)\n",
-                    (unsigned long long)b, be32(c + 4));
-            hv_dt_fixup_tree(b, be32(c + 4));
-            found = 1;
-            break;
+    while (next_touched_run(cur, ram_size, &rstart, &rend)) {
+        cur = rend;
+        uint64_t pos = rstart;
+        while (pos + nlen <= rend) {
+            const uint8_t *hit = memmem(ram + pos, (size_t)(rend - pos), STOCK_NAME, nlen);
+            if (!hit) break;
+            uint64_t hoff = (uint64_t)(hit - ram);
+            string_hits++;
+            if (hits < 3)
+                fprintf(stderr, "hengevm: device tree: product-name string at RAM +%llx\n", (unsigned long long)hoff);
+            hits++;
+            /* The tree's magic precedes the string; walk back to the nearest valid
+               header whose span reaches the string. */
+            uint64_t floor = hoff > (1u << 20) ? hoff - (1u << 20) : 0;
+            int found = 0;
+            for (uint64_t b = hoff & ~3ull; b > floor; b -= 4) {
+                const uint8_t *c = ram + b;
+                if (c[0] != 0xd0 || c[1] != 0x0d || c[2] != 0xfe || c[3] != 0xed) continue;
+                if (!is_dtb(c, ram_size - b) || b + be32(c + 4) <= hoff) continue;
+                fprintf(stderr, "hengevm: device tree: the string sits in a tree at RAM +%llx (%u bytes)\n",
+                        (unsigned long long)b, be32(c + 4));
+                hv_dt_fixup_tree(b, be32(c + 4));
+                found = 1;
+                break;
+            }
+            if (found) { find_by_property(); return; } /* other copies may still be waiting */
+            if (patch_adt_containing(hoff)) { find_by_property(); return; }
+            if (hits <= 3)
+                fprintf(stderr, "hengevm: device tree: no tree magic before the string at +%llx; patching the string\n",
+                        (unsigned long long)hoff);
+            patch_name_in_place(hoff);
+            pos = hoff + nlen;
         }
-        if (found) { find_by_property(); return; } /* other copies may still be waiting */
-        if (patch_adt_containing(hoff)) { find_by_property(); return; }
-        if (hits <= 3)
-            fprintf(stderr, "hengevm: device tree: no tree magic before the string at +%llx; patching the string\n",
-                    (unsigned long long)hoff);
-        patch_name_in_place(hoff);
-        pos = hoff + nlen;
     }
     find_by_property();
 }
@@ -949,26 +1032,34 @@ static void scan_pass(void) {
         }
     }
     /* Page-aligned trees anywhere in RAM: iBoot may load the tree high. */
-    for (uint64_t off = 0; off + 40 <= ram_size; off += 0x1000) {
-        const uint8_t *b = ram + off;
-        if (b[0] != 0xd0 || b[1] != 0x0d || b[2] != 0xfe || b[3] != 0xed) continue;
-        magic_seen++;
-        if (!is_dtb(b, ram_size - off)) {
-            if (magic_logged < 5) {
-                magic_logged++;
-                fprintf(stderr, "hengevm: device tree: magic at RAM +%llx, header rejected (ver %u, total %u, struct@%u, strings@%u)\n",
-                        (unsigned long long)off, be32(b + 20), be32(b + 4), be32(b + 8), be32(b + 12));
+    uint64_t cur = 0, rstart = 0, rend = 0;
+    while (next_touched_run(cur, ram_size, &rstart, &rend)) {
+        cur = rend;
+        for (uint64_t off = (rstart + 0xfff) & ~0xfffull; off + 40 <= rend && off + 40 <= ram_size; off += 0x1000) {
+            const uint8_t *b = ram + off;
+            if (b[0] != 0xd0 || b[1] != 0x0d || b[2] != 0xfe || b[3] != 0xed) continue;
+            magic_seen++;
+            if (!is_dtb(b, ram_size - off)) {
+                if (magic_logged < 5) {
+                    magic_logged++;
+                    fprintf(stderr, "hengevm: device tree: magic at RAM +%llx, header rejected (ver %u, total %u, struct@%u, strings@%u)\n",
+                            (unsigned long long)off, be32(b + 20), be32(b + 4), be32(b + 8), be32(b + 12));
+                }
+                continue;
             }
-            continue;
+            magic_valid++;
+            consider(off, ram_size - off);
         }
-        magic_valid++;
-        consider(off, ram_size - off);
     }
     /* Finer: iBoot's heap allocations are 16-byte aligned, not always page-aligned. */
     uint64_t limit = ram_size < SCAN_WINDOW ? ram_size : SCAN_WINDOW;
-    for (uint64_t off = 0; off + 40 <= limit; off += 16) {
-        const uint8_t *b = ram + off;
-        if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
+    uint64_t lcur = 0, lrstart = 0, lrend = 0;
+    while (next_touched_run(lcur, limit, &lrstart, &lrend)) {
+        lcur = lrend;
+        for (uint64_t off = (lrstart + 15) & ~15ull; off + 40 <= lrend && off + 40 <= limit; off += 16) {
+            const uint8_t *b = ram + off;
+            if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
+        }
     }
     find_boot_args_tree();
     find_by_string();
@@ -991,16 +1082,20 @@ void hv_dt_fixup_poll(void) {
             total_changed += n;
         }
     }
-    if (t - last_pass < SCAN_EVERY) return;
+    double every = have_final ? 0.25 : SCAN_EVERY;
+    if (t - last_pass < every) return;
     last_pass = t;
     scan_pass();
 }
 
 static void *scan_thread(void *arg) {
     (void)arg;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+#endif
     while (atomic_load(&active)) {
         hv_dt_fixup_poll();
-        usleep(1000);
+        usleep(have_final ? 5000 : 1000);
     }
     return NULL;
 }
