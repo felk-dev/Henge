@@ -15,7 +15,22 @@ name: Build Henge IPA
 
 # Manual only (Actions tab > Build Henge IPA > Run workflow): pushes to main don't build an IPA.
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner pool (switch if a pool is queued)'
+        required: true
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-15
+          - xcode-27
+      build_tipa:
+        description: 'Also package Henge.tipa (for TrollStore)'
+        required: false
+        type: boolean
+        default: false
 
 env:
   HUSK: ${{ github.workspace }}/Husk
@@ -23,16 +38,48 @@ env:
   #   IOS_DEPS ?= $(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot
   # (HUSK is only read by ios/scripts/fetch_deps.sh.)
   IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
 
 jobs:
   build:
-    # Xcode 27 image (arm64, GA since Oct 2026). Plain `xcode-27` is a standard
-    # runner, so it's free on public repos; `xcode-27-xlarge` is a paid larger
-    # runner. Table: https://github.com/actions/runner-images#available-images
-    runs-on: xcode-27
+    # Selectable macOS arm64 pool (macos-26 default; switch to macos-15 or xcode-27 if queued).
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
 
     steps:
+      - name: Select Xcode 26+ if needed
+        run: |
+          set -euo pipefail
+          ver=$(xcodebuild -version | awk 'NR==1{print $2}')
+          echo "Active Xcode: $ver"
+          major=${ver%%.*}
+          if [ "$major" -lt 26 ]; then
+            best=$(python3 -c '
+          import glob, os, re
+          cands = []
+          for p in glob.glob("/Applications/Xcode*.app"):
+              m = re.search(r"Xcode[_-](\d+)(?:\.(\d+))?(?:\.(\d+))?", os.path.basename(p))
+              if m:
+                  v = tuple(int(x or 0) for x in m.groups())
+                  if v[0] >= 26:
+                      stable = 0 if ("beta" in p.lower() or "rc" in p.lower()) else 1
+                      cands.append((v, stable, p))
+          if cands:
+              cands.sort()
+              print(cands[-1][2])
+          ')
+            if [ -z "$best" ]; then
+              echo "::error::Xcode 26+ is required for AppIcon.icon but was not found on this runner"
+              xcode-select -p
+              ls -d /Applications/Xcode* || true
+              exit 1
+            fi
+            echo "Switching Xcode to $best"
+            sudo xcode-select -s "$best/Contents/Developer"
+            xcodebuild -version
+          fi
+
       - name: Check out Henge (this fork)
         uses: actions/checkout@v4
         with:
@@ -49,6 +96,7 @@ jobs:
           path: Husk
 
       - name: Cache Husk's sources and prebuilt iOS pieces
+        id: husk-cache
         uses: actions/cache@v4
         with:
           path: |
@@ -56,19 +104,47 @@ jobs:
             Husk/build
           key: husk-ios-arm64-${{ hashFiles('Husk/scripts/build_ios.sh', 'Husk/scripts/fetch_sources.sh') }}
 
+      - name: Check Husk prebuilt outputs
+        id: husk-check
+        run: |
+          if [ -f Husk/build/ios-arm64/lib/libhusk_rppairing.a ] && \
+             [ -f Husk/build/ios-arm64/sysroot/lib/libslirp.a ] && \
+             [ -f Husk/build/ios-arm64/sysroot/lib/libglib-2.0.a ] && \
+             [ -f Husk/build/ios-arm64/sysroot/lib/libintl.a ] && \
+             [ -f Husk/build/ios-arm64/sysroot/lib/libpcre2-8.a ] && \
+             [ -f Husk/build/ios-arm64/sysroot/include/slirp/libslirp.h ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Husk prebuilt outputs present (cache hit)"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Husk prebuilt outputs missing (will fetch and build)"
+          fi
+
+      - name: Cache restore stack (libhengerestore.a)
+        id: restore-cache
+        uses: actions/cache@v4
+        with:
+          path: Henge/build/ios/libhengerestore.a
+          key: restore-ios-arm64-${{ hashFiles('Henge/tools/build_ios_restore.sh', 'Henge/host/libusb_shim.c', 'Henge/host/install.c', 'Henge/host/curl_shim.m', 'Henge/third_party/**') }}
+
       - name: Install build tools
         run: |
           set -euxo pipefail
-          brew install xcodegen meson ninja pkg-config
-          # Runner images ship rustup; add the iOS target if it's missing.
-          rustup target add aarch64-apple-ios || {
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            rustup target add aarch64-apple-ios
-          }
+          if [ "${{ steps.husk-check.outputs.ready }}" = "true" ]; then
+            brew install xcodegen
+          else
+            brew install xcodegen meson ninja pkg-config
+            # Runner images ship rustup; add the iOS target if it's missing.
+            rustup target add aarch64-apple-ios || {
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+              rustup target add aarch64-apple-ios
+            }
+          fi
 
       # build_ios.sh builds from third_party/build/<name>; the sources are
       # fetched by fetch_sources.sh, which Husk's own ci_build.sh runs first.
       - name: Fetch Husk's third-party sources
+        if: steps.husk-check.outputs.ready != 'true'
         working-directory: Husk
         run: bash scripts/fetch_sources.sh
 
@@ -78,10 +154,12 @@ jobs:
       # stages entirely: that's the Android emulator, minutes instead of an
       # hour-plus.
       - name: Build the iOS libraries Henge needs
+        if: steps.husk-check.outputs.ready != 'true'
         working-directory: Husk
         run: bash scripts/build_ios.sh libffi glib libslirp
 
       - name: Build Husk's on-device pairing library
+        if: steps.husk-check.outputs.ready != 'true'
         working-directory: Husk
         run: bash scripts/build_rppairing_ios.sh
 
@@ -90,12 +168,13 @@ jobs:
         run: zsh ios/scripts/fetch_deps.sh
 
       - name: Build the restore stack (libirecovery, usbmuxd, idevicerestore)
+        if: steps.restore-cache.outputs.cache-hit != 'true'
         working-directory: Henge
         run: zsh tools/build_ios_restore.sh
 
       - name: Build the engine
         working-directory: Henge
-        run: make ios-lib
+        run: make -j"$(sysctl -n hw.ncpu)" ios-lib
 
       - name: Package Henge.ipa
         working-directory: Henge
@@ -109,10 +188,12 @@ jobs:
           if-no-files-found: error
 
       - name: Package Henge.tipa
+        if: inputs.build_tipa == true
         working-directory: Henge
         run: zsh ios/scripts/package_ipa.sh --trollstore
 
       - name: Upload Henge.tipa
+        if: inputs.build_tipa == true
         uses: actions/upload-artifact@v4
         with:
           name: Henge-tipa-${{ github.sha }}
