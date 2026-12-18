@@ -24,6 +24,8 @@
    is anything to do. ram is the guest's RAM (ram_base its physical base, for
    reading boot_args pointers), which the scan reads and writes. */
 int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id);
+/* Skip untouched anonymous pages with mincore() during full-RAM scans (only safe when RAM is not file-backed). */
+void hv_dt_fixup_set_sparse_scan(int on);
 
 /* The rest of the machine's identity (devices/platform.c), written into the tree's own properties
    when the firmware's tree has them: serial-number, mlb-serial-number and model-number as strings

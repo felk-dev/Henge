@@ -318,11 +318,14 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     int account_compat = c->account_compat && !c->installer;
     if (getenv("HV_ACCOUNT_COMPAT")) account_compat = !c->installer; /* bring-up and tests */
     if (account_compat) hv_legacy_vmm_configure(&m);
-    hv_dt_fixup_set_identity(c->installer ? NULL : &id);
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM,
+    hv_dt_fixup_set_identity((c->installer || c->resuming) ? NULL : &id);
+    dt_fixup_on = !c->installer && !c->resuming && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM,
                                                      c->product_name && *c->product_name ? c->product_name : id.product_name,
                                                      c->model_id && *c->model_id ? c->model_id : id.model);
-    if (dt_fixup_on) hv_dt_fixup_run();
+    if (dt_fixup_on) {
+        hv_dt_fixup_set_sparse_scan(board.ram_fd < 0);
+        hv_dt_fixup_run();
+    }
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
         else net_on = 1;
