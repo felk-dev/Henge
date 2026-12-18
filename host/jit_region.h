@@ -37,6 +37,7 @@ void hv_jit_finish2(HvJitRegion *region, uint32_t *a, size_t na, uint32_t *b, si
    B): the instruction caches drop the line without waiting for them all to have done so. A CPU still running the old
    branch takes the way the old one went (chaining: the exit's stub, which follows the slot) until its cache lets go. */
 void hv_jit_finish_branch(HvJitRegion *region, uint32_t *word);
+void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t count);
 
 /* Space for `words` instructions, or NULL when the region is full. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words);

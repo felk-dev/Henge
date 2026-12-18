@@ -31,6 +31,8 @@ static void knobs_init(void) {
        since 2026-11-09: a checked skip on the phone found a kept user entry out of date (a stack page, no mapping),
        the stale state that flush exists to retire (xnu reusing a hardware ASID, which can leave every process's kept
        entries stale, not just the incoming one's). It was worth ~3% on a process-spawn loop; not worth guest memory. */
+    if (!getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = 1;
+    if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
 }
@@ -60,6 +62,7 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
 }
 
 static int init_rest(HvMachine *m) {
+    hv_mmu_init_env();
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
     pthread_mutexattr_t ra;
@@ -96,8 +99,9 @@ static int init_rest(HvMachine *m) {
        a JIT check of 200 recompiled functions correct; bench times the same within noise). */
     hv_knob[HV_K_IJCPAGES] = getenv("HV_IJC_PAGES") ? atoi(getenv("HV_IJC_PAGES")) : 1;
     hv_knob[HV_K_DNSPROXY] = getenv("HV_DNS_PROXY") ? atoi(getenv("HV_DNS_PROXY")) : 1;
-    /* So the tests can run the translator these ways too (the iOS and --phone paths read them in knobs_init). */
-    if (getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = atoi(getenv("HV_SUPERBLOCKS"));
+    /* Enable superblocks and cold-placed grouped TLB coalescing by default (overridable via HV_SUPERBLOCKS=0 / HV_GROUPS=0). */
+    hv_knob[HV_K_SUPERBLOCKS] = getenv("HV_SUPERBLOCKS") ? atoi(getenv("HV_SUPERBLOCKS")) : 1;
+    hv_knob[HV_K_GROUPS] = getenv("HV_GROUPS") ? atoi(getenv("HV_GROUPS")) : 1;
     /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
        on the phone, Golden Gate's boot and login send 80-240K such accesses a second to the helper without it. It
        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
@@ -124,6 +128,7 @@ static int init_rest(HvMachine *m) {
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
+        p->pwc_gen[0] = p->pwc_gen[1] = 1;
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
         p->ucode = calloc(1u << HV_UCODE_BITS, 8);
         p->cid_chunks = calloc(65536, sizeof *p->cid_chunks);
@@ -341,10 +346,13 @@ void hv_cpu_wake(HvCpu *cpu) {
     __asm__ volatile("sev" ::: "memory");
     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
     HvPerCpu *p = cpu->pc_state;
-    pthread_mutex_lock(&p->wake_mu);
-    p->wake_pending = 1;
-    pthread_cond_signal(&p->wake_cv);
-    pthread_mutex_unlock(&p->wake_mu);
+    __atomic_store_n(&p->wake_pending, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&p->wake_sleeping, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&p->wake_mu);
+        p->wake_pending = 1;
+        pthread_cond_signal(&p->wake_cv);
+        pthread_mutex_unlock(&p->wake_mu);
+    }
 }
 
 void hv_machine_kick_all(HvMachine *m) {
@@ -450,6 +458,8 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
 }
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
+    HvRam *mr = m->main_ram;
+    if (mr && pa - mr->pa < mr->size) return mr;
     for (int i = 0; i < m->nram; i++) {
         HvRam *r = &m->ram[i];
         if (pa - r->pa < r->size) return r;
@@ -483,6 +493,8 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        (whose next chain finds the new translation). Under the translation lock,
        as chaining them is: one that saw the old generation is done by now. */
     pthread_mutex_lock(&m->tr_mu);
+    uint32_t *sites[64];
+    size_t nsites = 0;
     for (uint32_t k = r->xhead[pg]; k;) {
         uint32_t idx = k - 1;
         k = m->slot_xnext[idx];
@@ -493,10 +505,15 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         if (site) {
             uint32_t insn = 0x14000000u | (uint32_t)((m->slot_stub[idx] - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
-            hv_jit_finish(&m->jit, site, 1);
+            sites[nsites++] = site;
+            if (nsites == sizeof sites / sizeof sites[0]) {
+                hv_jit_finish_words(&m->jit, sites, nsites);
+                nsites = 0;
+            }
         }
         m->nxchained--;
     }
+    if (nsites) hv_jit_finish_words(&m->jit, sites, nsites);
     r->xhead[pg] = 0;
     pthread_mutex_unlock(&m->tr_mu);
     /* The indirect-branch cache may lead into the stale blocks: drop those entries (or, without HV_IJC_PAGES, the

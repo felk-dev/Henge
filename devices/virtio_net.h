@@ -9,6 +9,7 @@
 typedef struct HvVirtioNet {
     HvVirtio vio;
     void (*transmit)(void *opaque, const uint8_t *frame, uint32_t len);
+    void (*rx_ready)(void *opaque);
     void *opaque;
     uint64_t tx_frames, rx_frames, rx_dropped;
 } HvVirtioNet;
@@ -16,6 +17,9 @@ typedef struct HvVirtioNet {
 HvVirtioNet *hv_virtio_net_create(HvMachine *m, HvPcie *bus, const uint8_t mac[6]);
 /* Returns 0 if the guest had no receive buffer posted (the caller keeps the frame for later). */
 int hv_virtio_net_receive(HvVirtioNet *n, const uint8_t *frame, uint32_t len);
+/* Batched receive path: callers invoke hv_virtio_net_rx_flush once after pushing a burst of frames. */
+int hv_virtio_net_receive_batch(HvVirtioNet *n, const uint8_t *frame, uint32_t len);
+void hv_virtio_net_rx_flush(HvVirtioNet *n);
 void hv_virtio_net_set_link(HvVirtioNet *n, int up);
 
 #endif

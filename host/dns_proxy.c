@@ -25,6 +25,7 @@
 #define MAX_ANSWERS 64
 #define MAX_RDATA 1024
 #define MAX_INFLIGHT 64
+#define DNS_WORKERS 16
 #define TIMEOUT_MS 4000
 
 typedef struct {
@@ -51,6 +52,28 @@ static atomic_ullong answered, handed_back, timed_out;
 static atomic_int stopping;
 static pthread_mutex_t lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t lifecycle_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t workers[DNS_WORKERS];
+static int n_workers, workers_started;
+static Query *work_q[MAX_INFLIGHT];
+static uint32_t q_head, q_tail;
+
+static void run_lookup(Query *q);
+
+static void *dns_worker(void *unused) {
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&lifecycle_mu);
+        while (q_head == q_tail && !atomic_load(&stopping))
+            pthread_cond_wait(&lifecycle_cv, &lifecycle_mu);
+        if (q_head == q_tail) {
+            pthread_mutex_unlock(&lifecycle_mu);
+            return NULL;
+        }
+        Query *q = work_q[q_head++ % MAX_INFLIGHT];
+        pthread_mutex_unlock(&lifecycle_mu);
+        run_lookup(q);
+    }
+}
 
 static void lookup_finished(void) {
     pthread_mutex_lock(&lifecycle_mu);
@@ -66,14 +89,37 @@ void hv_dns_proxy_start(void) {
     atomic_store(&handed_back, 0);
     atomic_store(&timed_out, 0);
     atomic_store(&unanswered_in_a_row, 0);
+    q_head = q_tail = 0;
+    if (!workers_started) {
+        pthread_attr_t at;
+        int attr_ok = pthread_attr_init(&at) == 0;
+        if (attr_ok) pthread_attr_setstacksize(&at, 256 * 1024);
+        n_workers = 0;
+        for (int i = 0; i < DNS_WORKERS; i++) {
+            if (pthread_create(&workers[n_workers], attr_ok ? &at : NULL, dns_worker, NULL) != 0) break;
+            n_workers++;
+        }
+        if (attr_ok) pthread_attr_destroy(&at);
+        workers_started = (n_workers > 0);
+    }
     pthread_mutex_unlock(&lifecycle_mu);
 }
 
 void hv_dns_proxy_stop(void) {
     pthread_mutex_lock(&lifecycle_mu);
     atomic_store(&stopping, 1);
+    int join_workers = workers_started;
+    int count = n_workers;
+    workers_started = 0;
+    pthread_cond_broadcast(&lifecycle_cv);
     while (atomic_load(&inflight)) pthread_cond_wait(&lifecycle_cv, &lifecycle_mu);
     pthread_mutex_unlock(&lifecycle_mu);
+    if (join_workers) {
+        for (int i = 0; i < count; i++) pthread_join(workers[i], NULL);
+        pthread_mutex_lock(&lifecycle_mu);
+        n_workers = 0;
+        pthread_mutex_unlock(&lifecycle_mu);
+    }
 }
 
 static int64_t now_ms(void) {
@@ -151,9 +197,7 @@ static uint16_t ip_checksum(const uint8_t *p, uint32_t n) {
 
 /* The reply frame, from 10.0.2.3:53 to the guest's port, with rcode and the answers that fit. */
 static void reply(Query *q, int rcode) {
-    static const size_t cap = 14 + 20 + 8 + 4096;
-    uint8_t *f = calloc(1, cap);
-    if (!f) return;
+    uint8_t f[14 + 20 + 8 + 1500] = {0};
     const uint8_t *in = q->frame;
     memcpy(f, in + 6, 6);     /* to the guest's MAC */
     memcpy(f + 6, in, 6);     /* from the one it sent to */
@@ -212,15 +256,13 @@ static void reply(Query *q, int rcode) {
     wr16(udp + 4, udplen);
     wr16(udp + 6, 0); /* no UDP checksum: allowed over IPv4 */
     q->send(f, 14 + iplen, 1);
-    free(f);
 }
 
-static void *lookup(void *arg) {
-    Query *q = arg;
+static void run_lookup(Query *q) {
     if (atomic_load(&stopping)) {
         free(q);
         lookup_finished();
-        return NULL;
+        return;
     }
     DNSServiceRef ref = NULL;
     DNSServiceErrorType err = DNSServiceQueryRecord(&ref, kDNSServiceFlagsReturnIntermediates, 0, q->name, q->qtype,
@@ -237,7 +279,7 @@ static void *lookup(void *arg) {
             int64_t left = end - now_ms();
             if (left <= 0) break;
             struct pollfd p = {fd, POLLIN, 0};
-            int r = poll(&p, 1, (int)(left < 100 ? left : 100));
+            int r = poll(&p, 1, (int)(left < 50 ? left : 50));
             if (r > 0 && DNSServiceProcessResult(ref) != kDNSServiceErr_NoError) {
                 q->failed = 1;
                 break;
@@ -260,7 +302,6 @@ static void *lookup(void *arg) {
     }
     free(q);
     lookup_finished();
-    return NULL;
 }
 
 int hv_dns_proxy_on(void) {
@@ -308,30 +349,29 @@ int hv_dns_proxy_take(const uint8_t *p, uint32_t len, HvDnsSend send) {
         free(q);
         return 0;
     }
+    memcpy(q->frame, p, 14 + iplen);
+    q->len = 14 + iplen;
+    q->ip_off = 14, q->udp_off = 14 + ihl, q->dns_off = 14 + ihl + 8, q->qend = q->dns_off + qend;
+    q->send = send;
     pthread_mutex_lock(&lifecycle_mu);
-    if (atomic_load(&stopping) || atomic_load(&inflight) >= MAX_INFLIGHT) {
+    if (atomic_load(&stopping) || !workers_started || atomic_load(&inflight) >= MAX_INFLIGHT) {
         pthread_mutex_unlock(&lifecycle_mu);
         free(q);
         return 0;
     }
     atomic_fetch_add(&inflight, 1);
-    pthread_mutex_unlock(&lifecycle_mu);
-    memcpy(q->frame, p, 14 + iplen);
-    q->len = 14 + iplen;
-    q->ip_off = 14, q->udp_off = 14 + ihl, q->dns_off = 14 + ihl + 8, q->qend = q->dns_off + qend;
-    q->send = send;
-    pthread_t t;
-    pthread_attr_t at;
-    pthread_attr_init(&at);
-    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&at, 256 * 1024);
-    int ok = pthread_create(&t, &at, lookup, q) == 0;
-    pthread_attr_destroy(&at);
-    if (!ok) {
+    if (q->qtype == 28 && q->qclass == 1) {
+        /* libslirp is IPv4-only (in6_enabled is false), so answer AAAA with immediate NODATA. */
+        pthread_mutex_unlock(&lifecycle_mu);
+        reply(q, 0);
+        atomic_fetch_add(&answered, 1);
         free(q);
         lookup_finished();
-        return 0;
+        return 1;
     }
+    work_q[q_tail++ % MAX_INFLIGHT] = q;
+    pthread_cond_signal(&lifecycle_cv);
+    pthread_mutex_unlock(&lifecycle_mu);
     return 1;
 }
 

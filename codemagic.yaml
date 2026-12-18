@@ -1,0 +1,175 @@
+workflows:
+  build-henge-ipa:
+    name: Build Henge IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    cache:
+      cache_paths:
+        - $HOME/henge-cache
+    scripts:
+      - name: Select Xcode 26+ and configure paths
+        script: |
+          set -euxo pipefail
+          ver=$(xcodebuild -version | awk 'NR==1{print $2}')
+          echo "Active Xcode: $ver"
+          major=${ver%%.*}
+          if [ "$major" -lt 26 ]; then
+            best=$(python3 -c '
+          import glob, os, re
+          cands = []
+          for p in glob.glob("/Applications/Xcode*.app"):
+              m = re.search(r"Xcode[_-](\d+)(?:\.(\d+))?(?:\.(\d+))?", os.path.basename(p))
+              if m:
+                  v = tuple(int(x or 0) for x in m.groups())
+                  if v[0] >= 26:
+                      stable = 0 if ("beta" in p.lower() or "rc" in p.lower()) else 1
+                      cands.append((v, stable, p))
+          if cands:
+              cands.sort()
+              print(cands[-1][2])
+          ')
+            if [ -z "$best" ]; then
+              echo "Xcode 26+ is required for AppIcon.icon but was not found" >&2
+              xcode-select -p
+              ls -d /Applications/Xcode* || true
+              exit 1
+            fi
+            echo "Switching Xcode to $best"
+            sudo xcode-select -s "$best/Contents/Developer"
+            xcodebuild -version
+          fi
+
+          {
+            echo "HUSK=$HOME/Husk"
+            echo "IOS_DEPS=$HOME/Husk/build/ios-arm64/sysroot"
+            echo "HENGE_CACHE=$HOME/henge-cache"
+            echo "HENGE_IPA_OUT=$CM_BUILD_DIR/Henge.ipa"
+          } >> "$CM_ENV"
+
+      - name: Check out Husk and evaluate cache
+        script: |
+          set -euxo pipefail
+          rm -rf "$HUSK"
+          git clone --depth 1 https://github.com/Leviidev/Husk.git "$HUSK"
+
+          husk_key=$(shasum -a 256 "$HUSK/scripts/build_ios.sh" "$HUSK/scripts/fetch_sources.sh" | shasum -a 256 | awk '{print $1}')
+          cached_key=""
+          if [ -f "$HENGE_CACHE/husk/husk.key" ]; then
+            cached_key=$(cat "$HENGE_CACHE/husk/husk.key")
+          fi
+
+          if [ "$cached_key" = "$husk_key" ] && \
+             [ -f "$HENGE_CACHE/husk/build/ios-arm64/lib/libhusk_rppairing.a" ] && \
+             [ -f "$HENGE_CACHE/husk/build/ios-arm64/sysroot/lib/libslirp.a" ] && \
+             [ -f "$HENGE_CACHE/husk/build/ios-arm64/sysroot/lib/libglib-2.0.a" ] && \
+             [ -f "$HENGE_CACHE/husk/build/ios-arm64/sysroot/lib/libintl.a" ] && \
+             [ -f "$HENGE_CACHE/husk/build/ios-arm64/sysroot/lib/libpcre2-8.a" ] && \
+             [ -f "$HENGE_CACHE/husk/build/ios-arm64/sysroot/include/slirp/libslirp.h" ]; then
+            mkdir -p "$HUSK/build"
+            ditto "$HENGE_CACHE/husk/build" "$HUSK/build"
+            if [ -d "$HENGE_CACHE/husk/third_party_build" ]; then
+              mkdir -p "$HUSK/third_party/build"
+              ditto "$HENGE_CACHE/husk/third_party_build" "$HUSK/third_party/build"
+            fi
+            echo "HUSK_READY=true" >> "$CM_ENV"
+            echo "Husk prebuilt cache hit ($husk_key)"
+          else
+            echo "HUSK_READY=false" >> "$CM_ENV"
+            echo "HUSK_KEY=$husk_key" >> "$CM_ENV"
+            echo "Husk prebuilt cache miss ($husk_key)"
+          fi
+
+      - name: Install build tools
+        script: |
+          set -euxo pipefail
+          if [ "$HUSK_READY" = "true" ]; then
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              brew install xcodegen
+            fi
+          else
+            pkgs=()
+            for p in xcodegen meson ninja pkg-config; do
+              if ! command -v "$p" >/dev/null 2>&1 && ! brew list --formula "$p" >/dev/null 2>&1; then
+                pkgs+=("$p")
+              fi
+            done
+            if [ "${#pkgs[@]}" -gt 0 ]; then
+              brew install "${pkgs[@]}"
+            fi
+            export PATH="$HOME/.cargo/bin:$PATH"
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            fi
+            rustup target add aarch64-apple-ios
+          fi
+
+      - name: Build Husk iOS dependencies on cache miss
+        script: |
+          set -euxo pipefail
+          if [ "$HUSK_READY" = "true" ]; then
+            echo "Using cached Husk outputs; skipping Husk build"
+            exit 0
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd "$HUSK"
+          bash scripts/fetch_sources.sh
+          bash scripts/build_ios.sh libffi glib libslirp
+          bash scripts/build_rppairing_ios.sh
+
+          rm -rf "$HENGE_CACHE/husk"
+          mkdir -p "$HENGE_CACHE/husk"
+          ditto "$HUSK/build" "$HENGE_CACHE/husk/build"
+          if [ -d "$HUSK/third_party/build" ]; then
+            ditto "$HUSK/third_party/build" "$HENGE_CACHE/husk/third_party_build"
+          fi
+          printf '%s\n' "$HUSK_KEY" > "$HENGE_CACHE/husk/husk.key"
+
+      - name: Copy prebuilt deps into Henge
+        script: |
+          set -euxo pipefail
+          cd "$CM_BUILD_DIR"
+          zsh ios/scripts/fetch_deps.sh
+
+      - name: Build or restore libhengerestore.a
+        script: |
+          set -euxo pipefail
+          cd "$CM_BUILD_DIR"
+          restore_key=$(find tools/build_ios_restore.sh host/libusb_shim.c host/install.c host/curl_shim.m third_party -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
+          cached_key=""
+          if [ -f "$HENGE_CACHE/restore/restore.key" ]; then
+            cached_key=$(cat "$HENGE_CACHE/restore/restore.key")
+          fi
+
+          if [ "$cached_key" = "$restore_key" ] && [ -f "$HENGE_CACHE/restore/libhengerestore.a" ]; then
+            mkdir -p build/ios
+            cp "$HENGE_CACHE/restore/libhengerestore.a" build/ios/libhengerestore.a
+            echo "Restored cached libhengerestore.a ($restore_key)"
+          else
+            if ! command -v cmake >/dev/null 2>&1; then
+              brew install cmake
+            fi
+            zsh tools/build_ios_restore.sh
+            rm -rf "$HENGE_CACHE/restore"
+            mkdir -p "$HENGE_CACHE/restore"
+            cp build/ios/libhengerestore.a "$HENGE_CACHE/restore/libhengerestore.a"
+            printf '%s\n' "$restore_key" > "$HENGE_CACHE/restore/restore.key"
+          fi
+
+      - name: Build the engine
+        script: |
+          set -euxo pipefail
+          cd "$CM_BUILD_DIR"
+          make -j"$(sysctl -n hw.ncpu)" ios-lib
+
+      - name: Package Henge.ipa
+        script: |
+          set -euxo pipefail
+          cd "$CM_BUILD_DIR"
+          zsh ios/scripts/package_ipa.sh
+    artifacts:
+      - Henge.ipa

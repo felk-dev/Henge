@@ -26,6 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "dt_fixup.h"
 #include "pvg_lite.h"
 #include "sysreg.h"
 #include "vm.h"
@@ -235,6 +236,8 @@ static void cpu_put(HvCpu *c, const CpuState *s) {
     c->cntv_ctl = s->cntv_ctl, c->cntv_cval = s->cntv_cval, c->cntp_ctl = s->cntp_ctl, c->cntp_cval = s->cntp_cval;
     c->excl_addr = ~0ull; /* an LDXR before the save: its STXR fails and the guest tries again, as after any interrupt */
     c->exit_req = 0;
+    c->tcr_valid = 0;
+    memset(c->pwc, 0, sizeof c->pwc);
     atomic_store(&c->halted, HV_HALT_NONE);
 }
 
@@ -686,6 +689,7 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     HvVmapple *b = hv_vm_board();
     int ncpus = hv_vm_ncpus();
     if (!m || !b || !b->ram) return fail(err, errlen, "No machine to restore into.");
+    hv_dt_fixup_stop();
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int fd = open(path, O_RDONLY);

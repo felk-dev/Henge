@@ -24,18 +24,21 @@
 #include <time.h>
 #include <unistd.h>
 
-#define QUEUE 512
+#define QUEUE 1024
+#define SLOT_INLINE 2048
 #define MAX_FRAME 65550
 #define MAX_TIMERS 64
 #define MAX_POLL 1024
 
 typedef struct Frame {
     uint32_t len;
+    uint8_t heap;
     uint8_t *data;
 } Frame;
 
 typedef struct Queue {
     Frame f[QUEUE];
+    uint8_t *pool;
     uint32_t head, tail;
     pthread_mutex_t mu;
 } Queue;
@@ -55,6 +58,7 @@ static int wake_pipe[2] = {-1, -1};
 static pthread_t network_thread;
 static int thread_started, queues_initialized;
 static _Atomic int stopping;
+static int rx_batch_pushed; /* owned solely by net_thread */
 static Timer timers[MAX_TIMERS];
 static struct pollfd pfds[MAX_POLL];
 static int npfd;
@@ -66,15 +70,28 @@ void hv_net_set_share_socket(const char *path) {
     snprintf(share_socket, sizeof share_socket, "%s", path ? path : "");
 }
 
-static int push(Queue *q, const uint8_t *data, uint32_t len) {
+static int push(Queue *q, const uint8_t *data, uint32_t len, int *was_empty) {
     pthread_mutex_lock(&q->mu);
-    int ok = q->tail - q->head < QUEUE;
+    uint32_t h = __atomic_load_n(&q->head, __ATOMIC_ACQUIRE);
+    int ok = q->tail - h < QUEUE;
     if (ok) {
-        Frame *f = &q->f[q->tail % QUEUE];
-        f->data = malloc(len);
+        uint32_t idx = q->tail % QUEUE;
+        Frame *f = &q->f[idx];
+        if (q->pool && len <= SLOT_INLINE) {
+            f->data = q->pool + (size_t)idx * SLOT_INLINE;
+            f->heap = 0;
+        } else {
+            f->data = malloc(len);
+            if (!f->data) {
+                pthread_mutex_unlock(&q->mu);
+                return 0;
+            }
+            f->heap = 1;
+        }
         memcpy(f->data, data, len);
         f->len = len;
-        q->tail++;
+        if (was_empty) *was_empty = (q->tail == h);
+        __atomic_store_n(&q->tail, q->tail + 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&q->mu);
     return ok;
@@ -112,7 +129,7 @@ static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque) {
     (void)opaque;
     if (len > MAX_FRAME) return (slirp_ssize_t)len;
     log_frame("rx", buf, (uint32_t)len);
-    if (push(&to_guest, buf, (uint32_t)len)) hv_machine_wake(machine);
+    if (push(&to_guest, buf, (uint32_t)len, NULL)) rx_batch_pushed = 1;
     return (slirp_ssize_t)len;
 }
 
@@ -218,6 +235,7 @@ static void *net_thread(void *unused) {
             char buf[64];
             while (read(wake_pipe[0], buf, sizeof buf) > 0) {}
         }
+        rx_batch_pushed = 0;
         slirp_pollfds_poll(slirp, r < 0, get_revents, NULL);
         now = now_ms();
         for (int i = 0; i < MAX_TIMERS; i++)
@@ -225,15 +243,20 @@ static void *net_thread(void *unused) {
                 timers[i].expire_ms = -1;
                 slirp_handle_timer(slirp, timers[i].id, timers[i].cb_opaque);
             }
-        /* What the guest sent since. */
-        for (;;) {
-            pthread_mutex_lock(&to_host.mu);
-            Frame f = {0, NULL};
-            if (to_host.head != to_host.tail) f = to_host.f[to_host.head++ % QUEUE];
+        /* What the guest sent since: hold the slot index until slirp_input finishes reading it. */
+        pthread_mutex_lock(&to_host.mu);
+        while (to_host.head != to_host.tail) {
+            Frame f = to_host.f[to_host.head % QUEUE];
             pthread_mutex_unlock(&to_host.mu);
-            if (!f.data) break;
             slirp_input(slirp, f.data, (int)f.len);
-            free(f.data);
+            if (f.heap) free(f.data);
+            pthread_mutex_lock(&to_host.mu);
+            __atomic_store_n(&to_host.head, to_host.head + 1, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&to_host.mu);
+        if (rx_batch_pushed) {
+            rx_batch_pushed = 0;
+            hv_machine_wake(machine);
         }
     }
     return NULL;
@@ -243,10 +266,13 @@ static void *net_thread(void *unused) {
 static void dns_send(const uint8_t *frame, uint32_t len, int guest) {
     if (guest) {
         log_frame("rx dns", frame, len);
-        if (push(&to_guest, frame, len)) hv_machine_wake(machine);
-    } else if (push(&to_host, frame, len)) {
-        char c = 0;
-        (void)!write(wake_pipe[1], &c, 1);
+        if (push(&to_guest, frame, len, NULL)) hv_machine_wake(machine);
+    } else {
+        int was_empty = 0;
+        if (push(&to_host, frame, len, &was_empty) && was_empty) {
+            char c = 0;
+            (void)!write(wake_pipe[1], &c, 1);
+        }
     }
 }
 
@@ -256,7 +282,8 @@ static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     hv_net_tx_frames++;
     log_frame("tx", frame, len);
     if (hv_dns_proxy_take(frame, len, dns_send)) return;
-    if (push(&to_host, frame, len)) {
+    int was_empty = 0;
+    if (push(&to_host, frame, len, &was_empty) && was_empty) {
         char c = 0;
         (void)!write(wake_pipe[1], &c, 1);
     }
@@ -264,19 +291,29 @@ static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
 
 void hv_net_poll(void) {
     if (!net) return;
-    for (;;) {
-        pthread_mutex_lock(&to_guest.mu);
-        Frame f = {0, NULL};
-        if (to_guest.head != to_guest.tail) f = to_guest.f[to_guest.head % QUEUE];
+    if (__atomic_load_n(&to_guest.head, __ATOMIC_RELAXED) == __atomic_load_n(&to_guest.tail, __ATOMIC_ACQUIRE)) return;
+    int delivered = 0;
+    pthread_mutex_lock(&to_guest.mu);
+    while (to_guest.head != to_guest.tail) {
+        Frame f = to_guest.f[to_guest.head % QUEUE];
         pthread_mutex_unlock(&to_guest.mu);
-        if (!f.data) return;
-        if (!hv_virtio_net_receive(net, f.data, f.len)) return; /* no buffer posted yet: try again later */
+        if (!hv_virtio_net_receive_batch(net, f.data, f.len)) {
+            if (delivered) hv_virtio_net_rx_flush(net);
+            return; /* no buffer posted yet: try again later */
+        }
         hv_net_rx_frames++;
+        delivered++;
+        if (f.heap) free(f.data);
         pthread_mutex_lock(&to_guest.mu);
-        to_guest.head++;
-        pthread_mutex_unlock(&to_guest.mu);
-        free(f.data);
+        __atomic_store_n(&to_guest.head, to_guest.head + 1, __ATOMIC_RELEASE);
     }
+    pthread_mutex_unlock(&to_guest.mu);
+    if (delivered) hv_virtio_net_rx_flush(net);
+}
+
+static void on_rx_ready(void *opaque) {
+    (void)opaque;
+    hv_net_poll();
 }
 
 int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
@@ -288,6 +325,8 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     pthread_mutex_init(&to_guest.mu, NULL);
     pthread_mutex_init(&to_host.mu, NULL);
     queues_initialized = 1;
+    to_guest.pool = malloc((size_t)QUEUE * SLOT_INLINE);
+    to_host.pool = malloc((size_t)QUEUE * SLOT_INLINE);
     if (pipe(wake_pipe) != 0) { hv_net_detach(); return -1; }
     fcntl(wake_pipe[0], F_SETFL, O_NONBLOCK);
     fcntl(wake_pipe[1], F_SETFL, O_NONBLOCK);
@@ -321,6 +360,7 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     }
     net = n;
     n->transmit = transmit;
+    n->rx_ready = on_rx_ready;
     if (pthread_create(&network_thread, NULL, net_thread, NULL) != 0) { hv_net_detach(); return -1; }
     thread_started = 1;
     return 0;
@@ -335,14 +375,21 @@ void hv_net_detach(void) {
         pthread_join(network_thread, NULL);
         thread_started = 0;
     }
-    if (net) net->transmit = NULL;
+    if (net) {
+        net->transmit = NULL;
+        net->rx_ready = NULL;
+    }
     if (slirp) slirp_cleanup(slirp);
     slirp = NULL;
     if (queues_initialized) {
         Queue *queues[] = {&to_guest, &to_host};
         for (int i = 0; i < 2; i++) {
             Queue *q = queues[i];
-            while (q->head != q->tail) free(q->f[q->head++ % QUEUE].data);
+            while (q->head != q->tail) {
+                Frame *f = &q->f[q->head++ % QUEUE];
+                if (f->heap) free(f->data);
+            }
+            free(q->pool);
             pthread_mutex_destroy(&q->mu);
             memset(q, 0, sizeof *q);
         }

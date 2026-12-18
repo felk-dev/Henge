@@ -148,6 +148,20 @@ int main(void) {
     check("restart after fallback gets a fresh failure streak", hv_dns_proxy_on());
     hv_dns_proxy_stop();
     check("fallback session releases every resolver", atomic_load(&active) == 0);
+
+    uint8_t aaaa_packet[96];
+    memcpy(aaaa_packet, packet, sizeof aaaa_packet);
+    aaaa_packet[14 + 20 + 8 + 12 + 16] = 28; /* qtype = AAAA */
+    hv_dns_proxy_start();
+    int started_before = atomic_load(&started), sent_before = atomic_load(&sent);
+    check("AAAA answered immediately as NODATA without spawning host lookup",
+          hv_dns_proxy_take(aaaa_packet, 14 + iplen, send_frame) &&
+              atomic_load(&sent) == sent_before + 1 &&
+              atomic_load(&started) == started_before);
+    hv_dns_proxy_stop();
+    check("stopped session rejects AAAA too",
+          !hv_dns_proxy_take(aaaa_packet, 14 + iplen, send_frame) && atomic_load(&active) == 0);
+
     printf("DNS lifecycle: %d failures\n", failures);
     return failures != 0;
 }

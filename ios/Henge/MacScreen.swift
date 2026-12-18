@@ -1,12 +1,14 @@
+import GameController
 import SwiftUI
 import UIKit
 
 /// A Mac app's screen (Mac apps with windows, experimental): the windows Henge's AppKit hands over, scaled to fit,
 /// with the Mac's pointer drawn over them, fingers as a trackpad (or, in touch mode, as a mouse where they land), and
 /// the iOS keyboard as a Mac keyboard.
-final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
+final class MacScreenUIView: UIView, UIGestureRecognizerDelegate {
     private let stage = CALayer()
     private var holders: [CALayer] = []
+    private let imeView = MacIMEView()
     var screen = CGSize(width: 1180, height: 680)
 
     /// The Mac's pointer, drawn over the screen (fingers have none): in the Mac's points, origin bottom left.
@@ -104,8 +106,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         arrow.shadowOffset = CGSize(width: 0, height: 1)
         layer.addSublayer(arrow)
         applyMode()
-        inputAssistantItem.leadingBarButtonGroups = [] // no shortcut bar over the Mac's screen
-        inputAssistantItem.trailingBarButtonGroups = []
+        imeView.sticky = sticky
+        addSubview(imeView)
     }
 
     private func applyMode() {
@@ -160,6 +162,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func padTapped(_ g: UITapGestureRecognizer) {
+        imeView.commitAndReset()
+        if !imeView.isFirstResponder { _ = imeView.becomeFirstResponder() }
         let quick = Date().timeIntervalSince(lastTap) < 0.4 && hypot(cursor.x - lastTapAt.x, cursor.y - lastTapAt.y) < 6
         let clicks: Int32 = quick ? 2 : 1
         lastTap = Date()
@@ -169,6 +173,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func padRightTapped(_ g: UITapGestureRecognizer) {
+        imeView.commitAndReset()
+        if !imeView.isFirstResponder { _ = imeView.becomeFirstResponder() }
         pointerEvent(3)
         pointerEvent(4)
     }
@@ -206,7 +212,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         super.didMoveToWindow()
         // The screen takes the keyboard from the start (a hardware keyboard types into the app at once); the on-screen
         // one comes only with the keyboard button.
-        if window != nil { DispatchQueue.main.async { _ = self.becomeFirstResponder() } }
+        if window != nil { DispatchQueue.main.async { _ = self.imeView.becomeFirstResponder() } }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -311,6 +317,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
+        imeView.commitAndReset()
+        if !imeView.isFirstResponder { _ = imeView.becomeFirstResponder() }
         let p = g.location(in: self)
         mouse(5, p, clicks: 0)
         mouse(1, p)
@@ -319,13 +327,11 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     /// The keyboard button: the iOS keyboard comes up as the Mac's keyboard, or goes (the screen keeps the hardware
     /// keyboard either way).
-    private var softKeyboard = false
-    private let noKeyboard = UIView(frame: .zero)
-    override var inputView: UIView? { softKeyboard ? nil : noKeyboard }
     func toggleKeyboard() {
-        softKeyboard.toggle()
-        if !isFirstResponder { _ = becomeFirstResponder() }
-        reloadInputViews()
+        imeView.softKeyboard.toggle()
+        imeView.accessoryView = imeView.softKeyboard ? keyRow.view : nil
+        if !imeView.isFirstResponder { _ = imeView.becomeFirstResponder() }
+        imeView.reloadInputViews()
     }
 
     /// Above the iOS keyboard, the Mac's keys it lacks: esc, tab, the modifiers (held for the next key) and arrows.
@@ -340,15 +346,17 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         host.view.autoresizingMask = .flexibleWidth
         return host
     }()
-    override var inputAccessoryView: UIView? { softKeyboard ? keyRow.view : nil }
 
     /// A key of the row (esc, tab, an arrow), with the modifiers held for it.
     func typeSpecial(_ code: UInt16, _ chars: String) {
-        key(code, chars, flags: sticky.flags)
+        imeView.commitAndReset()
+        MacIMEView.sendKey(code, chars, flags: sticky.flags)
         sticky.clear()
     }
 
     @objc private func doubleTapped(_ g: UITapGestureRecognizer) {
+        imeView.commitAndReset()
+        if !imeView.isFirstResponder { _ = imeView.becomeFirstResponder() }
         let p = g.location(in: self)
         mouse(1, p, clicks: 1)
         mouse(2, p, clicks: 1)
@@ -401,65 +409,379 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func rightClicked(_ g: UITapGestureRecognizer) {
+        imeView.commitAndReset()
+        if !imeView.isFirstResponder { _ = imeView.becomeFirstResponder() }
         let p = g.location(in: self)
         mouse(3, p)
         mouse(4, p)
     }
+}
 
-    // MARK: the keyboard
+/// Native invisible `UITextView` that lets UIKit's hardware/software IME drive Korean & CJK syllable composition
+/// reliably (`UITextPosition`/`UITextRange` identity, `UIKeyboardImpl` state) and diffs committed/marked changes to
+/// Henge's AppKit `NSTextInputClient` bridge.
+private final class MacIMEView: UITextView, UITextViewDelegate {
+    var softKeyboard = false
+    var accessoryView: UIView?
+    weak var sticky: MacStickyKeys?
 
-    override var canBecomeFirstResponder: Bool { true }
-    var hasText: Bool { true }
+    private let noKeyboard = UIView(frame: .zero)
+    private var hardwareKeyboardSeen = false
+    private var hasHardwareKeyboard: Bool { GCKeyboard.coalesced != nil || hardwareKeyboardSeen }
+    private var kcObserver: NSObjectProtocol?
+    private var kdObserver: NSObjectProtocol?
 
-    func insertText(_ text: String) {
-        let held = sticky.flags
-        for ch in text {
-            var s = String(ch)
-            if s == "\n" { key(36, "\r", flags: held); continue }
-            let (code, shift) = MacKeys.code(for: ch)
-            var flags = held | (shift ? 1 << 17 : 0)
-            // With Command or Control held the key's plain character, as AppKit's key equivalents expect (⌘L, ⌃A);
-            // Shift held from the row makes a letter a capital.
-            if held & (1 << 20 | 1 << 18) != 0 { s = s.lowercased() }
-            else if held & (1 << 17) != 0 { s = s.uppercased(); flags |= 1 << 17 }
-            key(code, s, flags: flags)
+    private var isInternalUpdate = false
+    private var editDepth = 0
+    private var deferredSyncScheduled = false
+    private var lastCommitted = " "
+    private var lastMarked = ""
+    private var lastMarkedSel = NSRange(location: 0, length: 0)
+    private var imePassedKeys: Set<UIKeyboardHIDUsage> = []
+    private var syncPressedKeys: Set<UIKeyboardHIDUsage> = []
+
+    init() {
+        super.init(frame: CGRect(x: 8, y: 8, width: 1, height: 18), textContainer: nil)
+        delegate = self
+        alpha = 0.01
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        textColor = .clear
+        tintColor = .clear
+        isScrollEnabled = false
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        autocorrectionType = .no
+        autocapitalizationType = .none
+        spellCheckingType = .no
+        smartQuotesType = .no
+        smartDashesType = .no
+        smartInsertDeleteType = .no
+        inlinePredictionType = .no
+        inputAssistantItem.leadingBarButtonGroups = [] // no shortcut bar over the Mac's screen
+        inputAssistantItem.trailingBarButtonGroups = []
+        isInternalUpdate = true
+        text = " "
+        selectedRange = NSRange(location: 1, length: 0)
+        isInternalUpdate = false
+        kcObserver = NotificationCenter.default.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { [weak self] _ in
+            self?.reloadInputViews()
         }
-        sticky.clear()
+        kdObserver = NotificationCenter.default.addObserver(forName: .GCKeyboardDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.hardwareKeyboardSeen = false
+            self.reloadInputViews()
+        }
     }
 
-    func deleteBackward() {
-        key(51, "\u{7f}", flags: sticky.flags)
-        sticky.clear()
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let kcObserver { NotificationCenter.default.removeObserver(kcObserver) }
+        if let kdObserver { NotificationCenter.default.removeObserver(kdObserver) }
     }
 
-    private func key(_ code: UInt16, _ chars: String, flags: UInt = 0) {
+    override var inputView: UIView? {
+        get { (softKeyboard || hasHardwareKeyboard) ? nil : noKeyboard }
+        set {}
+    }
+
+    override var inputAccessoryView: UIView? {
+        get { softKeyboard ? accessoryView : nil }
+        set { accessoryView = newValue }
+    }
+
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool { false }
+    override var keyCommands: [UIKeyCommand]? { nil }
+
+    private func performTextEdit(_ body: () -> Void) {
+        editDepth += 1
+        body()
+        editDepth -= 1
+        if editDepth == 0 { syncState() }
+    }
+
+    private func scheduleDeferredSync() {
+        guard !deferredSyncScheduled else { return }
+        deferredSyncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.deferredSyncScheduled else { return }
+            self.deferredSyncScheduled = false
+            self.syncState()
+        }
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        if !isInternalUpdate && editDepth == 0 { scheduleDeferredSync() }
+    }
+
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        if !isInternalUpdate && editDepth == 0 && markedTextRange != nil { scheduleDeferredSync() }
+    }
+
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        performTextEdit { super.setMarkedText(markedText, selectedRange: selectedRange) }
+    }
+
+    override func setAttributedMarkedText(_ markedText: NSAttributedString?, selectedRange: NSRange) {
+        performTextEdit { super.setAttributedMarkedText(markedText, selectedRange: selectedRange) }
+    }
+
+    override func unmarkText() {
+        performTextEdit { super.unmarkText() }
+    }
+
+    override func insertText(_ text: String) {
+        performTextEdit { super.insertText(text) }
+    }
+
+    override func deleteBackward() {
+        performTextEdit { super.deleteBackward() }
+    }
+
+    override func replace(_ range: UITextRange, withText text: String) {
+        performTextEdit { super.replace(range, withText: text) }
+    }
+
+    func commitAndReset() {
+        if markedTextRange != nil { unmarkText() }
+        if !lastMarked.isEmpty {
+            lastMarked = ""
+            lastMarkedSel = NSRange(location: 0, length: 0)
+            henge_tl_app_unmark_text()
+        }
+        if (text ?? "") != " " || lastCommitted != " " || !lastMarked.isEmpty {
+            resetToSentinel()
+        }
+    }
+
+    private func resetShadowBufferIfNeeded() {
+        if markedTextRange == nil && ((text ?? "") != " " || lastCommitted != " ") {
+            resetToSentinel()
+        }
+    }
+
+    private func resetToSentinel() {
+        isInternalUpdate = true
+        text = " "
+        selectedRange = NSRange(location: 1, length: 0)
+        lastCommitted = " "
+        lastMarked = ""
+        lastMarkedSel = NSRange(location: 0, length: 0)
+        isInternalUpdate = false
+    }
+
+    private func currentState() -> (committed: String, marked: String, markedSel: NSRange) {
+        let full = text ?? ""
+        guard let mr = markedTextRange else {
+            return (full, "", NSRange(location: 0, length: 0))
+        }
+        let nsFull = full as NSString
+        let start = max(0, min(offset(from: beginningOfDocument, to: mr.start), nsFull.length))
+        let len = max(0, min(offset(from: mr.start, to: mr.end), nsFull.length - start))
+        let committed = nsFull.substring(to: start) + nsFull.substring(from: start + len)
+        let marked = len > 0 ? nsFull.substring(with: NSRange(location: start, length: len)) : ""
+        if marked.isEmpty {
+            return (committed, "", NSRange(location: 0, length: 0))
+        }
+        let sr = selectedRange
+        let mLen = (marked as NSString).length
+        let selLoc = max(0, min(sr.location - start, mLen))
+        let selEnd = max(selLoc, min(sr.location + sr.length - start, mLen))
+        return (committed, marked, NSRange(location: selLoc, length: selEnd - selLoc))
+    }
+
+    private func syncState() {
+        guard !isInternalUpdate && editDepth == 0 else { return }
+        deferredSyncScheduled = false
+        let (newCommitted, newMarked, newMarkedSel) = currentState()
+        if newCommitted == lastCommitted && newMarked == lastMarked && newMarkedSel == lastMarkedSel {
+            return
+        }
+
+        let oldChars = Array(lastCommitted)
+        let newChars = Array(newCommitted)
+        var common = 0
+        while common < oldChars.count && common < newChars.count && oldChars[common] == newChars[common] {
+            common += 1
+        }
+        let deletedCount = oldChars.count - common
+        let insertedStr = String(newChars[common...])
+        let hadMarked = !lastMarked.isEmpty
+        let held = sticky?.flags ?? 0
+
+        lastCommitted = newCommitted
+        lastMarked = newMarked
+        lastMarkedSel = newMarkedSel
+
+        var emitted = false
+        if deletedCount > 0 {
+            if hadMarked {
+                henge_tl_app_set_marked_text("", 0, 0)
+            }
+            let needsSyncBS = !insertedStr.isEmpty || !newMarked.isEmpty
+            for _ in 0..<deletedCount {
+                if needsSyncBS {
+                    henge_tl_app_backspace_sync()
+                } else {
+                    Self.sendKey(51, "\u{7f}", flags: held)
+                }
+            }
+            emitted = true
+            if !insertedStr.isEmpty {
+                emitInsertedText(insertedStr, hadMarked: false, held: held)
+            }
+            if !newMarked.isEmpty {
+                newMarked.withCString { henge_tl_app_set_marked_text($0, Int32(newMarkedSel.location), Int32(newMarkedSel.length)) }
+            }
+        } else if !insertedStr.isEmpty {
+            emitInsertedText(insertedStr, hadMarked: hadMarked, held: held)
+            emitted = true
+            if !newMarked.isEmpty {
+                newMarked.withCString { henge_tl_app_set_marked_text($0, Int32(newMarkedSel.location), Int32(newMarkedSel.length)) }
+            }
+        } else {
+            if !newMarked.isEmpty {
+                newMarked.withCString { henge_tl_app_set_marked_text($0, Int32(newMarkedSel.location), Int32(newMarkedSel.length)) }
+            } else if hadMarked {
+                henge_tl_app_set_marked_text("", 0, 0)
+            }
+        }
+
+        if emitted { sticky?.clear() }
+
+        if newMarked.isEmpty {
+            if newCommitted.isEmpty {
+                resetToSentinel()
+            } else if newCommitted.count > 64 {
+                let trimmed = " " + String(newCommitted.suffix(16))
+                isInternalUpdate = true
+                text = trimmed
+                selectedRange = NSRange(location: (trimmed as NSString).length, length: 0)
+                lastCommitted = trimmed
+                isInternalUpdate = false
+            } else {
+                let endLoc = ((text ?? "") as NSString).length
+                if selectedRange.location != endLoc || selectedRange.length != 0 {
+                    isInternalUpdate = true
+                    selectedRange = NSRange(location: endLoc, length: 0)
+                    isInternalUpdate = false
+                }
+            }
+        }
+    }
+
+    private func emitInsertedText(_ inserted: String, hadMarked: Bool, held: UInt) {
+        let segments = inserted.split(separator: "\n", omittingEmptySubsequences: false)
+        for (i, seg) in segments.enumerated() {
+            if i > 0 {
+                if hadMarked && i == 1 && segments[0].isEmpty {
+                    henge_tl_app_set_marked_text("", 0, 0)
+                }
+                Self.sendKey(36, "\r", flags: held)
+            }
+            if !seg.isEmpty {
+                if (hadMarked && i == 0) || (held == 0 && !seg.allSatisfy(\.isASCII)) {
+                    String(seg).withCString { henge_tl_app_insert_text($0) }
+                } else {
+                    for ch in seg {
+                        Self.sendASCIIChar(ch, held: held)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func sendASCIIChar(_ ch: Character, held: UInt) {
+        var s = String(ch)
+        let (code, shift) = MacKeys.code(for: ch)
+        var flags = held | (shift ? 1 << 17 : 0)
+        // With Command or Control held the key's plain character, as AppKit's key equivalents expect (⌘L, ⌃A);
+        // Shift held from the row makes a letter a capital.
+        if held & (1 << 20 | 1 << 18) != 0 { s = s.lowercased() }
+        else if held & (1 << 17) != 0 { s = s.uppercased(); flags |= 1 << 17 }
+        sendKey(code, s, flags: flags)
+    }
+
+    static func sendKey(_ code: UInt16, _ chars: String, flags: UInt = 0) {
         chars.withCString { c in
-            henge_tl_app_key(1, code, c, flags)
-            henge_tl_app_key(0, code, c, flags)
+            henge_tl_app_key_sync(1, code, c, flags)
+            henge_tl_app_key_sync(0, code, c, flags)
         }
     }
 
     /// A hardware keyboard: every key with its Mac key code, held as long as it is held, with its modifiers (Command
-    /// shortcuts included). Not passed on, so the text path (insertText) doesn't type it a second time.
+    /// shortcuts included). Non-modifier printing keys pass to UIKit's native IME so Korean/CJK composition works.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var rest = Set<UIPress>()
         for p in presses {
-            guard let k = p.key, let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
-            henge_tl_app_key(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            guard let k = p.key else { rest.insert(p); continue }
+            if !hardwareKeyboardSeen {
+                hardwareKeyboardSeen = true
+                if !softKeyboard && GCKeyboard.coalesced == nil { reloadInputViews() }
+            }
+            guard let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
+            let hasMod = k.modifierFlags.contains(.command) || k.modifierFlags.contains(.control) || k.modifierFlags.contains(.alternate)
+            if hasMod {
+                if markedTextRange != nil || !lastMarked.isEmpty { commitAndReset() }
+                else { resetShadowBufferIfNeeded() }
+                henge_tl_app_key(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            } else if MacKeys.special[k.keyCode] != nil {
+                if markedTextRange != nil {
+                    let lang = textInputMode?.primaryLanguage ?? ""
+                    let isCandidateIME = lang.hasPrefix("ja") || lang.hasPrefix("zh")
+                    let passToIME = (k.keyCode == .keyboardDeleteOrBackspace || k.keyCode == .keyboardReturnOrEnter || k.keyCode == .keypadEnter)
+                        || (isCandidateIME && (k.keyCode == .keyboardLeftArrow || k.keyCode == .keyboardRightArrow
+                            || k.keyCode == .keyboardUpArrow || k.keyCode == .keyboardDownArrow
+                            || k.keyCode == .keyboardEscape || k.keyCode == .keyboardTab))
+                    if passToIME {
+                        imePassedKeys.insert(k.keyCode)
+                        rest.insert(p)
+                    } else {
+                        commitAndReset()
+                        syncPressedKeys.insert(k.keyCode)
+                        henge_tl_app_key_sync(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+                    }
+                } else {
+                    resetShadowBufferIfNeeded()
+                    syncPressedKeys.insert(k.keyCode)
+                    henge_tl_app_key_sync(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+                }
+            } else {
+                imePassedKeys.insert(k.keyCode)
+                rest.insert(p)
+            }
         }
         if !rest.isEmpty { super.pressesBegan(rest, with: event) }
     }
 
-    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    private func handlePressRelease(_ presses: Set<UIPress>) -> Set<UIPress> {
         var rest = Set<UIPress>()
         for p in presses {
             guard let k = p.key, let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
-            henge_tl_app_key(0, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            if imePassedKeys.remove(k.keyCode) != nil {
+                rest.insert(p)
+                continue
+            }
+            if syncPressedKeys.remove(k.keyCode) != nil {
+                henge_tl_app_key_sync(0, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            } else {
+                henge_tl_app_key(0, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            }
         }
+        return rest
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = handlePressRelease(presses)
         if !rest.isEmpty { super.pressesEnded(rest, with: event) }
     }
 
-    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) { pressesEnded(presses, with: event) }
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = handlePressRelease(presses)
+        if !rest.isEmpty { super.pressesCancelled(rest, with: event) }
+    }
 }
 
 /// Modifiers tapped on the key row: held for the next key, then let go (AppKit's flag bits).

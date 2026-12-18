@@ -152,6 +152,7 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
             layer.anchorPoint = CGPointZero;
             layer.frame = self->_frame;
             layer.hidden = self.hidden;
+            if (objc_getAssociatedObject(self, @selector(clipsToBounds))) layer.masksToBounds = YES;
             CGFloat scale = self->_window ? self->_window.backingScaleFactor : hk_presenter()->scale;
             layer.contentsScale = scale;
         }
@@ -311,6 +312,46 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
     else [self addSubview:replacement positioned:NSWindowBelow relativeTo:nil];
 }
 
+- (void)sortSubviewsUsingFunction:(NSComparisonResult (*)(__kindof NSView *, __kindof NSView *, void *))compare context:(void *)context {
+    if (!compare || _subviews.count < 2) return;
+    NSArray<NSView *> *before = [_subviews copy];
+    [_subviews sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSView *a, NSView *b) {
+        return compare(a, b, context);
+    }];
+    if ([_subviews isEqualToArray:before]) return;
+    CALayer *mine = _layer;
+    if (!mine) return;
+    NSMutableArray<CALayer *> *subs = [mine.sublayers mutableCopy];
+    if (!subs.count) return;
+    NSMutableArray<NSNumber *> *slots = [NSMutableArray array];
+    for (NSUInteger i = 0; i < subs.count; i++) {
+        CALayer *l = subs[i];
+        for (NSView *v in _subviews) {
+            if (v->_layer == l) {
+                [slots addObject:@(i)];
+                break;
+            }
+        }
+    }
+    if (slots.count != _subviews.count) {
+        no_actions(^{
+            for (NSView *v in self->_subviews) {
+                CALayer *l = v.layer;
+                [l removeFromSuperlayer];
+                [mine addSublayer:l];
+            }
+        });
+        return;
+    }
+    NSUInteger k = 0;
+    for (NSView *v in _subviews) {
+        subs[slots[k++].unsignedIntegerValue] = v->_layer;
+    }
+    no_actions(^{
+        mine.sublayers = subs;
+    });
+}
+
 - (void)viewWillMoveToWindow:(NSWindow *)window {}
 - (void)viewDidMoveToWindow {}
 - (void)viewWillMoveToSuperview:(NSView *)superview {}
@@ -396,15 +437,42 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
     [self setFrame:f];
 }
 
+- (void)viewDidHide {}
+- (void)viewDidUnhide {}
+- (void)hk_notifyDidHide {
+    [self viewDidHide];
+    for (NSView *v in [_subviews copy])
+        if (!v.hidden) [v hk_notifyDidHide];
+}
+- (void)hk_notifyDidUnhide {
+    [self viewDidUnhide];
+    for (NSView *v in [_subviews copy])
+        if (!v.hidden) [v hk_notifyDidUnhide];
+}
 - (void)setHidden:(BOOL)hidden {
     if (self.hidden == hidden) return;
+    BOOL ancestorHidden = _superview ? [_superview isHiddenOrHasHiddenAncestor] : NO;
     objc_setAssociatedObject(self, @selector(isHidden), @(hidden), OBJC_ASSOCIATION_RETAIN);
     CALayer *l = _layer;
     no_actions(^{
         l.hidden = hidden;
     });
+    if (!ancestorHidden) {
+        if (hidden) [self hk_notifyDidHide];
+        else [self hk_notifyDidUnhide];
+    }
 }
 - (BOOL)isHidden { return [objc_getAssociatedObject(self, @selector(isHidden)) boolValue]; }
+- (BOOL)clipsToBounds { return _layer ? _layer.masksToBounds : objc_getAssociatedObject(self, @selector(clipsToBounds)) != nil; }
+- (void)setClipsToBounds:(BOOL)flag {
+    objc_setAssociatedObject(self, @selector(clipsToBounds), flag ? @YES : nil, OBJC_ASSOCIATION_RETAIN);
+    CALayer *l = _layer;
+    if (l) {
+        no_actions(^{
+            l.masksToBounds = flag;
+        });
+    }
+}
 - (BOOL)isHiddenOrHasHiddenAncestor {
     for (NSView *v = self; v; v = v->_superview)
         if (v.hidden) return YES;
@@ -1498,12 +1566,17 @@ static void wake_perform(void *info) {}
         if (_stopRequested && !_running) return nil;
         NSTimeInterval left = date ? date.timeIntervalSinceNow : 0;
         if (left <= 0) {
-            CFRunLoopRunInMode((__bridge CFStringRef)mode, 0, true);
+            @autoreleasepool {
+                CFRunLoopRunInMode((__bridge CFStringRef)mode, 0, true);
+            }
             e = [self hk_takeMatching:mask dequeue:dequeue];
             if (e && dequeue) _current = e;
             return e;
         }
-        CFRunLoopRunResult r = CFRunLoopRunInMode((__bridge CFStringRef)mode, MIN(left, 1e9), true);
+        CFRunLoopRunResult r;
+        @autoreleasepool {
+            r = CFRunLoopRunInMode((__bridge CFStringRef)mode, MIN(left, 1e9), true);
+        }
         if (_stopRequested) {
             e = [self hk_takeMatching:mask dequeue:dequeue];
             if (e && dequeue) _current = e;

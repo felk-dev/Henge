@@ -169,6 +169,93 @@ int main(void) {
         if (!run(&copy, &c, 0)) check(p->name, "1 then 2 after patching", c.x[1], 3);
     }
 
+    /* MMU-on SVC/ERET loop exercising hv_fast_exc (-mgeneral-regs-only):
+       callee-saved GPRs, q0..q31, NZCV and banked SPs must survive intact. */
+    {
+        static HvMachine fm;
+        static HvCpu fc;
+        static __uint128_t v_want[32];
+        static uint64_t x_want[31];
+        hv_machine_init(&fm, 4 << 20);
+        fm.stats_interval = 1;
+        uint64_t *pt_mem = aligned_alloc(16384, 6 * 16384);
+        uint32_t *u_mem = aligned_alloc(16384, 16384);
+        uint32_t *k_mem = aligned_alloc(16384, 16384);
+        memset(pt_mem, 0, 6 * 16384);
+        memset(u_mem, 0, 16384);
+        memset(k_mem, 0, 16384);
+        const uint64_t PT_PA = 0x40000000ull, U_PA = 0x41000000ull, K_PA = 0x42000000ull;
+        hv_machine_add_ram(&fm, PT_PA, 6 * 16384, pt_mem, 0);
+        hv_machine_add_ram(&fm, U_PA, 16384, u_mem, 1);
+        hv_machine_add_ram(&fm, K_PA, 16384, k_mem, 1);
+
+        const uint64_t uva = 0x10000000ull, kva = 0xffffffc000000000ull;
+        pt_mem[0 * 2048 + ((uva >> 36) & 7)] = (PT_PA + 0x4000) | 3;
+        pt_mem[1 * 2048 + ((uva >> 25) & 0x7ff)] = (PT_PA + 0x8000) | 3;
+        pt_mem[2 * 2048 + ((uva >> 14) & 0x7ff)] = U_PA | 0x443ull; /* PAGE | AF | AP(1) */
+        pt_mem[3 * 2048 + ((kva >> 36) & 7)] = (PT_PA + 0x10000) | 3;
+        pt_mem[4 * 2048 + ((kva >> 25) & 0x7ff)] = (PT_PA + 0x14000) | 3;
+        pt_mem[5 * 2048 + ((kva >> 14) & 0x7ff)] = K_PA | 0x483ull; /* PAGE | AF | AP(2) */
+
+        u_mem[0] = 0xd4002461u; /* svc #0x123 */
+        u_mem[1] = 0xd53b420du; /* mrs x13, nzcv */
+        u_mem[2] = 0xf100054au; /* subs x10, x10, #1 */
+        u_mem[3] = 0x54ffffa1u; /* b.ne -12 (u_mem[0]) */
+        u_mem[4] = 0xd503201fu; /* nop */
+
+        uint32_t *kv = k_mem + (0x400 / 4);
+        kv[0] = 0xd538400cu; /* mrs x12, spsr_el1 */
+        kv[1] = 0x9100056bu; /* add x11, x11, #1 */
+        kv[2] = 0xd69f03e0u; /* eret */
+
+        hv_cpu_reset(&fc, &fm);
+        seed_cpu(&fc, 99, 0xdead0000ull);
+        memcpy(v_want, fc.v, sizeof v_want);
+        memcpy(x_want, fc.x, sizeof x_want);
+        fc.ttbr0_el1 = PT_PA;
+        fc.ttbr1_el1 = PT_PA + 0xc000;
+        fc.tcr_el1 = 25u | (2u << 14) | (25u << 16) | (1u << 30) | (5ull << 32);
+        fc.mair_el1 = 0xff;
+        fc.sctlr_el1 |= 1;
+        fc.cpacr_el1 = 3u << 20;
+        fc.vbar_el1 = kva;
+        fc.el = 0;
+        fc.spsel = 0;
+        fc.daif = 0;
+        fc.sp = 0xdead0000ull;
+        fc.sp_el0 = 0xdead0000ull;
+        fc.sp_el1 = 0xbeef0000ull;
+        fc.nzcv = 0x60000000ull;
+        fc.pc = uva;
+        fc.x[10] = 5;
+        fc.x[11] = 0;
+        fc.x[12] = 0;
+        fc.x[13] = 0;
+        fm.stop_pc = uva + 16;
+
+        int rr = hv_run(&fc);
+        check("fast_exc", "returns HALT", rr, HV_EXIT_HALT);
+        check("fast_exc", "iterations", fc.x[11], 5);
+        check("fast_exc", "EL0", fc.el, 0);
+        check("fast_exc", "SP_EL0", fc.sp, 0xdead0000ull);
+        check("fast_exc", "SP_EL1", fc.sp_el1, 0xbeef0000ull);
+        check("fast_exc", "ESR_EL1", fc.esr_el1, 0x56000123ull);
+        check("fast_exc", "ELR_EL1", fc.elr_el1, uva + 4);
+        check("fast_exc", "SPSR NZCV preserved", fc.x[12] & 0xf0000000ull, 0x20000000ull);
+        check("fast_exc", "ERET NZCV preserved", fc.x[13] & 0xf0000000ull, 0x20000000ull);
+        check("fast_exc", "fast_resumes >= 6", fm.stats.fast_resumes >= 6, 1);
+        check("fast_exc", "SIMD q0..q31 intact", memcmp(fc.v, v_want, sizeof v_want) == 0, 1);
+        int gpr_ok = 1;
+        for (int r = 19; r <= 30; r++)
+            if (r != 28 && fc.x[r] != x_want[r]) gpr_ok = 0;
+        check("fast_exc", "callee-saved GPRs intact", gpr_ok, 1);
+
+        hv_machine_free(&fm);
+        free(pt_mem);
+        free(u_mem);
+        free(k_mem);
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
