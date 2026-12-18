@@ -217,14 +217,20 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
     return 1;
 }
 
-/* ldr xR, =value. The pool sits after the cold code, so a hot block's literal is a load from a line the data
-   cache rarely holds (5% of translated-code samples on the Mac): values that take at most three MOVZ/MOVN/MOVK
-   (nearly all addresses, user and kernel) can be built in the register instead, in as many words: HV_MOVIMM=1
-   (off: no measured gain on the Mac mix, 2026-11-08). */
+/* ldr xR, =value. Inline 1-instruction constants directly, and deduplicate
+   repeated pool entries within a block. With HV_MOVIMM=1, up to 3-instruction
+   constants are also built in registers. */
 static void put_lit(Emit *e, int reg, uint64_t value) {
-    if (hv_knob[HV_K_MOVIMM] && put_mov_imm(e, reg, value, 3)) return;
-    e->pool[e->npool] = value;
-    e->fix[e->nfix++] = (LitFix){e->n, FIX_LDR, e->npool++, (uint8_t)(e->in_cold && !e->flat)};
+    if (put_mov_imm(e, reg, value, hv_knob[HV_K_MOVIMM] ? 3 : 1)) return;
+    uint32_t idx = e->npool;
+    for (uint32_t k = 0; k < e->npool; k++)
+        if (e->pool[k] == value) { idx = k; break; }
+    if (idx == e->npool) {
+        if (e->npool < MAX_LITS) e->pool[e->npool++] = value;
+        else { e->overflow = 1; return; }
+    }
+    if (e->nfix < MAX_LITS) e->fix[e->nfix++] = (LitFix){e->n, FIX_LDR, idx, (uint8_t)(e->in_cold && !e->flat)};
+    else e->overflow = 1;
     put(e, 0x58000000u | reg);
 }
 
@@ -490,6 +496,7 @@ static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t rfla
 /* The return address is where it goes back to, so the thunk's RET goes where the CPU expects
    and leaves its stack of return addresses as it was. The HvHelperInfo is in the pool. */
 static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
+    if (e->npool + 2 > MAX_LITS || e->nfix >= MAX_LITS) { e->overflow = 1; return; }
     uint32_t info = e->npool;
     e->pool[info] = pc;
     e->pool[info + 1] = (uint64_t)insn | (uint64_t)op << 32;
@@ -847,12 +854,10 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
-    uint8_t s = 15; /* free scratch: the spill below is empty */
-    spill(e, &s, 1);
+    uint8_t s = 15; /* free scratch: never spilled, so the exit chains directly */
     put(e, LDR_X(s, 28, slot_of(rt)));
     put(e, (bare & ~0x1fu) | s);
-    put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .nrestore = 1, .restore = {s}, .plain = 1});
-    unspill(e, &s, 1);
+    put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .nrestore = 0, .plain = 1});
     if (superblocks() && go_on(e, pc)) return 0;
     put_branch_exit(e, pc + 4, 1);
     return 1;
@@ -1082,11 +1087,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(U));
-    /* Writeback forms change their base, and the retry recomputes it: those
-       (and RMW, exclusive and vector forms) go straight to the helper. */
-    int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* Refill TLB inline via hv_tlb_refill on miss (including PRE/POST, RMW, and vectors). */
+    int can_refill = op.bytes <= 64 && !e->slow_mem;
+    /* hv_tlb_refill's flags: bit 10 align, bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
+    uint32_t rflags = can_refill ? (op.align && op.bytes > 1 ? 1u << 10 : 0) | 1u << 9 |
+                                   (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path (on by default,
                         see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
@@ -1477,7 +1482,20 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
 }
 
 static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
-    if (((insn >> 19) & 3) == 0) return 0; /* MSR (immediate) */
+    if (((insn >> 19) & 3) == 0) { /* MSR (immediate) */
+        uint32_t op1 = (insn >> 16) & 7, op2 = (insn >> 5) & 7, imm = (insn >> 8) & 0xf;
+        uint32_t field = op1 << 3 | op2;
+        int el1 = (e->flags & HV_BLOCK_EL1) != 0;
+        if (field == 032 || field == 031 || (el1 && field == 003)) { /* DIT (24), SSBS (12), UAO (23) */
+            uint32_t on = imm & 1;
+            put(e, LDR_X(6, 28, HV_CPU_PSTATE_EXTRA));
+            put(e, field == 032 ? 0xd2a02007u : field == 003 ? 0xd2a01007u : 0xd2820007u);
+            put(e, (on ? 0xaa000000u : 0x8a200000u) | 7 << 16 | 6 << 5 | 6);
+            put(e, STR_X(6, 28, HV_CPU_PSTATE_EXTRA));
+            return 1;
+        }
+        return 0;
+    }
     int read = (insn >> 21) & 1, rt = insn & 0x1f;
     uint32_t reg = (insn >> 5) & 0xffff;
     int el1 = (e->flags & HV_BLOCK_EL1) != 0, spx = (e->flags & HV_BLOCK_SPX) != 0;
@@ -1569,8 +1587,9 @@ static int is_fp_insn(uint32_t insn) {
 static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     /* One verified CSET in EL1: the helper lets the policy replace only the
        answer observed by selected account/activation/cloud processes. */
-    if (insn == 0x1a9f07e8 && (e->flags & HV_BLOCK_EL1) && e->m->cpus[0] &&
-        e->m->compat_match && e->m->compat_match(e->m->cpus[0], pc)) {
+    HvCpu *compat_cpu = hv_self ? hv_self : e->m->cpus[0];
+    if (insn == 0x1a9f07e8 && (e->flags & HV_BLOCK_EL1) && compat_cpu &&
+        e->m->compat_match && e->m->compat_match(compat_cpu, pc)) {
         put_helper(e, pc, insn, HV_OP_COMPAT);
         return 0;
     }
@@ -1707,8 +1726,9 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     }
     case HV_INSN_BARRIER: {
         uint32_t op2 = (insn >> 5) & 7;
-        if (op2 == 2) {
-            put_helper(e, pc, insn, HV_OP_CLREX);
+        if (op2 == 2) { /* CLREX */
+            put(e, 0x92800006u);                    /* movn x6, #0 */
+            put(e, STR_X(6, 28, HV_CPU_EXCL_ADDR));
             return 0;
         }
         if (op2 == 6) { /* ISB: later instructions must see earlier system register writes */
@@ -1937,7 +1957,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
         for (uint32_t i = g->first; i <= end; i++) {
-            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
+            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nfix + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
             e->cur_pc = va + 4ull * i;
             e->cur_i = i;
             e->u_prev = e->u_live = 0;
@@ -1994,7 +2014,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         }
         e->after[i] = e->n;
         i++;
-        if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->other_n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 256 > MAX_RELS) break;
+        if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->other_n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nfix + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 256 > MAX_RELS) break;
     }
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;

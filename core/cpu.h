@@ -40,6 +40,26 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
 #define HV_CPU_RET_TAB 0x201000 /* just past the TLB */
 
+/* Pre-decoded TCR_EL1 parameters for one translation regime half (TTBR0 or TTBR1). */
+typedef struct HvTcrHalf {
+    uint64_t mask_data;
+    uint64_t mask_exec;
+    uint64_t g_mask;
+    uint64_t stride_mask;
+    uint64_t first_mask;
+    uint8_t g, stride, start_level, first_shift;
+    uint8_t epd, hpd;
+} HvTcrHalf;
+
+#define HV_PWC_BITS 7
+#define HV_PWC_SIZE (1u << HV_PWC_BITS)
+typedef struct HvPwcEntry {
+    uint64_t gen;  /* ((uint64_t)pwc_gen[hi] << 32) | pwc_slot_gen[slot]; 0 = empty */
+    uint64_t tag;  /* VA[55:25] | (hi << 32) | (hpd << 33) | (start_level << 34) */
+    uint64_t ttbr; /* TTBR base PA (OA_MASK & ~1ull) */
+    uint64_t base; /* 16 KB-aligned L3 table PA | ap_table | (pxn_table << 2) | (uxn_table << 3) */
+} HvPwcEntry;
+
 /* Guest CPU state. While a translated block runs, host x28 points here and the
    guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
    Guest x18, x28 and SP stay in this struct: Darwin reserves host x18, and the
@@ -128,6 +148,11 @@ typedef struct HvCpu {
     uint64_t csselr_el1;
     uint64_t cntkctl_el1;
     uint64_t actlr_el1;
+    uint64_t tcr_cached;
+    uint8_t tcr_valid;
+    HvTcrHalf tcr_half[2];
+    HvPwcEntry pwc[HV_PWC_SIZE];
+    uint32_t pwc_seen_gen[2];
     uint64_t sctlr_seen;     /* MMU/FP state the current TLB contents were filled under */
     uint64_t timer_due;      /* host time this CPU's timer next fires (the dispatcher's last tick said), 0: none */
     /* TLB slots (table << HV_TLB_BITS | index) filled with user addresses since the
@@ -302,6 +327,9 @@ static inline int hv_tlb_table(const HvCpu *cpu, int el) {
 extern int hv_tlb_tmajor;
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
     return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
+}
+static inline uint32_t hv_tlb_slot_of_code(uint16_t code) {
+    return hv_tlb_tmajor ? (uint32_t)(code & (HV_TLB_SIZE - 1)) : (uint32_t)(code >> 2);
 }
 static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return &cpu->tlb[hv_tlb_code(slot, table)]; }
 

@@ -2,6 +2,7 @@
 #define HENGEVM_GICV3_H
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "machine.h"
@@ -28,7 +29,13 @@ typedef struct HvGicCpu {
 
 typedef struct HvGic {
     HvMachine *m;
-    pthread_mutex_t mu;            /* the GIC's own lock (see gicv3.c) */
+    pthread_mutex_t mu;            /* the GIC's own lock (non-recursive; see gicv3.c) */
+    /* Runtime bitmask caches (not serialized; rebuilt in hv_gicv3_update). */
+    uint64_t spi_pend[(HV_GIC_NUM_IRQS + 63) / 64];
+    uint64_t spi_act[(HV_GIC_NUM_IRQS + 63) / 64];
+    uint32_t cpu_en[HV_MAX_CPUS];
+    uint32_t cpu_pend[HV_MAX_CPUS];
+    uint32_t cpu_act[HV_MAX_CPUS];
     uint32_t ctlr;                 /* GICD_CTLR */
     /* SPIs (INTIDs 32 and up; entries below 32 are unused: see HvGicCpu) */
     uint8_t group[HV_GIC_NUM_IRQS];
@@ -43,6 +50,8 @@ typedef struct HvGic {
     uint64_t spi_on[(HV_GIC_NUM_IRQS + 63) / 64]; /* SPIs that may be enabled (a superset: hppi checks each) */
     HvGicCpu cpu[HV_MAX_CPUS];
 } HvGic;
+
+_Static_assert((offsetof(HvGic, ctlr) & 7) == 0, "HvGic snapshot alignment");
 
 HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa);
 /* Drive an SPI's input line (32+). */

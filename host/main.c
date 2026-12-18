@@ -1140,7 +1140,7 @@ int main(int argc, char **argv) {
 
     HvVmConfig vc = {.rom = rom, .disk = disk_path, .aux = aux_path, .aux_offset = aux_offset, .ecid = ecid, .seed = seed,
                      .ram_mb = ram_mb, .ncpus = ncpus, .log = log, .no_net = getenv("HV_NO_NET") != NULL,
-                     .installer = install_ipsw != NULL, .serial = serial, .model = model, .soc_name = soc_name,
+                     .installer = install_ipsw != NULL, .resuming = resume_path != NULL, .serial = serial, .model = model, .soc_name = soc_name,
                      .product_name = product_name, .model_id = model_id};
     if (getenv("HV_JIT_MB")) vc.jit_bytes = (size_t)atoi(getenv("HV_JIT_MB")) << 20; /* debugging: a small region flushes often */
     hv_prof_register = hv_prof_register_thread;

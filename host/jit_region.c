@@ -123,6 +123,21 @@ void hv_jit_finish_branch(HvJitRegion *region, uint32_t *word) {
     __asm__ volatile("dsb ish\n\tic ivau, %0" ::"r"((uintptr_t)word & ~(uintptr_t)63) : "memory");
 }
 
+void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t count) {
+    (void)region;
+#if TARGET_OS_OSX
+    if (!region->rw_diff) pthread_jit_write_protect_np(1);
+#endif
+    if (!count) return;
+    __asm__ volatile("dsb ish" ::: "memory");
+    int n = 0;
+    for (size_t i = 0; i < count; i++) {
+        __asm__ volatile("ic ivau, %0" ::"r"((uintptr_t)words[i] & ~(uintptr_t)63) : "memory");
+        if (++n % 20 == 0) __asm__ volatile("dsb ish" ::: "memory");
+    }
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+}
+
 /* Any thread: an even number of words (blocks stay 8-byte aligned), taken atomically. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
     words = (words + 1) & ~(size_t)1;
