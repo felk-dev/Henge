@@ -846,7 +846,7 @@ static void wait_while_off(HvCpu *cpu) {
     pthread_mutex_lock(&p->wake_mu);
     __atomic_store_n(&cpu->parked_off, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&p->wake_sleeping, 1, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&cpu->off, __ATOMIC_SEQ_CST) && !__atomic_load_n(&cpu->halted, __ATOMIC_SEQ_CST)) {
+    while (__atomic_load_n(&cpu->off, __ATOMIC_SEQ_CST) && !cpu->halted) {
         __atomic_store_n(&p->wake_pending, 0, __ATOMIC_RELAXED);
         pthread_cond_wait(&p->wake_cv, &p->wake_mu);
     }
