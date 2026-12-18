@@ -400,23 +400,32 @@ void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsig
 }
 
 static id active_text_client(void) {
-    NSTextInputContext *ctx = [NSTextInputContext currentInputContext];
-    id client = ctx.client;
-    if (client) return client;
     NSWindow *w = NSApp.keyWindow ?: shown().lastObject;
     id r = w.firstResponder;
     SEL ins = NSSelectorFromString(@"insertText:replacementRange:");
     SEL mrk = NSSelectorFromString(@"setMarkedText:selectedRange:replacementRange:");
     if (r && ([r respondsToSelector:ins] || [r respondsToSelector:mrk])) return r;
-    return nil;
+    NSTextInputContext *ctx = [NSTextInputContext currentInputContext];
+    return ctx.client;
+}
+
+static void log_ime_client_once(id client) {
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        fprintf(stderr, "henge: tl: ime client=%s\n", client ? object_getClassName(client) : "(nil)");
+    }
 }
 
 void henge_tl_app_insert_text(const char *utf8) {
     if (!utf8 || !*utf8) return;
+    NSString *s = [NSString stringWithUTF8String:utf8];
+    if (!s.length) return;
     id client = active_text_client();
+    log_ime_client_once(client);
     SEL sel = NSSelectorFromString(@"insertText:replacementRange:");
     if (client && [client respondsToSelector:sel]) {
-        ((void (*)(id, SEL, id, NSRange))objc_msgSend)(client, sel, @(utf8), NSMakeRange(NSNotFound, 0));
+        ((void (*)(id, SEL, id, NSRange))objc_msgSend)(client, sel, s, NSMakeRange(NSNotFound, 0));
         return;
     }
     henge_tl_app_key(1, 0, utf8, 0);
@@ -425,9 +434,11 @@ void henge_tl_app_insert_text(const char *utf8) {
 
 void henge_tl_app_set_marked_text(const char *utf8, int sel_loc, int sel_len) {
     id client = active_text_client();
+    log_ime_client_once(client);
     SEL sel = NSSelectorFromString(@"setMarkedText:selectedRange:replacementRange:");
     if (!client || ![client respondsToSelector:sel]) return;
-    NSString *s = utf8 ? @(utf8) : @"";
+    NSString *s = utf8 ? [NSString stringWithUTF8String:utf8] : @"";
+    if (!s) s = @"";
     NSInteger len_total = (NSInteger)s.length;
     NSInteger loc = sel_loc < 0 ? len_total : (sel_loc > len_total ? len_total : sel_loc);
     NSInteger len = sel_len < 0 ? 0 : (loc + sel_len > len_total ? len_total - loc : sel_len);
@@ -440,6 +451,20 @@ void henge_tl_app_unmark_text(void) {
     SEL sel = NSSelectorFromString(@"unmarkText");
     if (client && [client respondsToSelector:sel])
         ((void (*)(id, SEL))objc_msgSend)(client, sel);
+}
+
+void henge_tl_app_backspace_sync(void) {
+    NSWindow *w = NSApp.keyWindow ?: shown().lastObject;
+    if (!w || !NSApp) return;
+    @autoreleasepool {
+        NSPoint loc = [w mouseLocationOutsideOfEventStream];
+        NSEvent *down = [[NSEvent hk_eventWithType:NSEventTypeKeyDown window:w location:loc modifiers:0 clickCount:0 button:0]
+            hk_withKeyCode:51 characters:@"\x7f" unmodified:@"\x7f" repeat:NO];
+        NSEvent *up = [[NSEvent hk_eventWithType:NSEventTypeKeyUp window:w location:loc modifiers:0 clickCount:0 button:0]
+            hk_withKeyCode:51 characters:@"\x7f" unmodified:@"\x7f" repeat:NO];
+        if (down) [NSApp sendEvent:down];
+        if (up) [NSApp sendEvent:up];
+    }
 }
 
 /* ---- the menu bar's menus, for MacScreenView's menu button ---- */

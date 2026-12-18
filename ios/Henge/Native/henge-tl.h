@@ -62,6 +62,7 @@ void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsig
 void henge_tl_app_insert_text(const char *utf8);
 void henge_tl_app_set_marked_text(const char *utf8, int sel_loc, int sel_len);
 void henge_tl_app_unmark_text(void);
+void henge_tl_app_backspace_sync(void);
 /* The app's menu bar menus, for the screen's menu button (a Mac app's menu bar has no place on iOS): a retained
    NSArray of items, each a dictionary with "title", "enabled", "state" (1 on, -1 mixed), "separator", "path" (the
    item's indices from the menu bar down, for henge_tl_app_menu_choose) and, for a submenu, "children". The menus are
