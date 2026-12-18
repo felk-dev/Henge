@@ -148,16 +148,18 @@ typedef struct HvTlbStash {
     uint32_t gen;        /* bumped by TLBIs (atomic) */
     uint32_t saved_gen;  /* gen when the entries were saved */
     uint32_t n;
+    uint8_t slot_bits_valid;
     uint64_t used;       /* for replacing the least recently saved */
     uint16_t *slot;      /* slot << 2 | table, as user_fills */
     HvTlbEntry *ent;
+    uint64_t slot_bits[HV_TLB_SIZE / 64]; /* bitmap of TLB slot indices in this stash */
 } HvTlbStash;
 
-typedef struct HvPerCpu {
+typedef struct __attribute__((aligned(128))) HvPerCpu {
     /* Interrupt lines into this CPU, driven by the GIC. First and together:
        translated code reads both with one load (HvCpu.lines_ptr). */
     int irq_line, fiq_line;
-    uint64_t *ijc;           /* indirect-branch cache tables (cpu->ijc points here) */
+    uint64_t *ijc __attribute__((aligned(128)));           /* indirect-branch cache tables (cpu->ijc points here) */
     uint64_t ijc_pages[2][1024]; /* hashed bitmap of the user pages any process cached targets in (for all-ASID TLBIs) */
     /* Hashed bitmap of (page, salt) pairs with cached targets: a TLBI for one
        address space drops its entries only if that address space cached
@@ -184,30 +186,30 @@ typedef struct HvPerCpu {
        a slot holding another block is passed over without reading it. */
     struct { uint64_t va; struct HvBlock *b; } jc[1 << HV_JC_BITS];
     /* WFI sleeps on this; device threads, the GIC and other CPUs signal it. */
-    pthread_mutex_t wake_mu;
+    pthread_mutex_t wake_mu __attribute__((aligned(128)));
     pthread_cond_t wake_cv;
     int wake_pending;
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the
        work at its next dispatcher entry and publishes ack_seq. */
-    pthread_mutex_t req_mu;
+    pthread_mutex_t req_mu __attribute__((aligned(128)));
     uint32_t req_flags;          /* HV_REQ_* */
     uint32_t nreq;
     struct { uint32_t op1, crn, crm, op2; uint64_t xt; } req[64]; /* TLBIs to apply */
     uint32_t nijc_page;
     uint64_t ijc_page[16];       /* code changed: cached targets to forget (hv_ijc_drop_code_page), queued as req */
-    uint64_t req_seq, ack_seq;
+    uint64_t req_seq __attribute__((aligned(128))), ack_seq;
     /* active: inside the dispatcher loop (0 while parked: WFI, powered off, at a
        flush barrier). tlb_live: active and not itself waiting for acks, i.e. it
        may be using TLB entries right now. */
     int active, tlb_live;
     uint32_t ack_waiters;        /* CPUs asleep in hv_cpu_sync waiting for ack_seq to move (HV_SYNC_WAIT) */
-    uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
+    uint32_t walk_seq __attribute__((aligned(128)));           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
     uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
-    HvTlbStash stash[HV_STASHES];
+    HvTlbStash stash[HV_STASHES] __attribute__((aligned(128)));
     uint64_t stash_clock;
 } HvPerCpu;
 
@@ -234,6 +236,7 @@ typedef struct HvMachine {
     /* Devices: called between blocks every so often and while the CPU waits.
        Returns the host time (mach_absolute_time units) of the next timer event, or 0. */
     uint64_t (*tick)(struct HvMachine *m, HvCpu *cpu);
+    uint64_t (*timer_tick)(struct HvMachine *m, HvCpu *cpu);
     void *tick_opaque;
     /* GIC CPU interface system registers (ICC_*_EL1), reg = op0:op1:CRn:CRm:op2. */
     uint64_t (*icc_read)(struct HvMachine *m, HvCpu *cpu, uint32_t reg);

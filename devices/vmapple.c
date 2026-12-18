@@ -247,6 +247,10 @@ static uint64_t tick(HvMachine *m, HvCpu *cpu) {
     return deadline;
 }
 
+static uint64_t timer_tick(HvMachine *m, HvCpu *cpu) {
+    return hv_timer_update(((HvVmapple *)m->tick_opaque)->gic, cpu);
+}
+
 int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size, HvDisk *root, HvDisk *aux,
                       const HvCfgParams *cfg, const uint8_t mac[6]) {
     memset(b, 0, sizeof *b);
@@ -296,6 +300,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
 
     b->gic = hv_gicv3_create(m, VMAPPLE_GIC_DIST, VMAPPLE_GIC_REDIST);
     hv_machine_add_mmio(m, VMAPPLE_GIC_MSI, 0x10000, b, gic_msi_read, gic_msi_write, "gic-msi");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     b->uart = hv_pl011_create(m, b->gic, VMAPPLE_UART, 32 + VMAPPLE_IRQ_UART);
     b->rtc = hv_pl031_create(m, b->gic, VMAPPLE_RTC, 32 + VMAPPLE_IRQ_RTC);
     b->gpio = hv_pl061_create(m, b->gic, VMAPPLE_GPIO, 32 + VMAPPLE_IRQ_GPIO);
@@ -333,6 +338,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     }
 
     m->tick = tick;
+    m->timer_tick = timer_tick;
     m->tick_opaque = b;
     cpu->m = m;
     return 0;
@@ -382,7 +388,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
     free(b->rtc);
     free(b->gpio);
     free(b->bdif);
-    free(b->aes);
+    hv_aes_destroy(b->aes);
     free(b->ctrr);
     free(b->sealed);
     free(b->cfg);

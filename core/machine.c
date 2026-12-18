@@ -60,6 +60,7 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
 }
 
 static int init_rest(HvMachine *m) {
+    hv_mmu_init_env();
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
     pthread_mutexattr_t ra;
@@ -450,6 +451,8 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
 }
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
+    HvRam *mr = m->main_ram;
+    if (mr && pa - mr->pa < mr->size) return mr;
     for (int i = 0; i < m->nram; i++) {
         HvRam *r = &m->ram[i];
         if (pa - r->pa < r->size) return r;
@@ -483,6 +486,8 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        (whose next chain finds the new translation). Under the translation lock,
        as chaining them is: one that saw the old generation is done by now. */
     pthread_mutex_lock(&m->tr_mu);
+    uint32_t *sites[64];
+    size_t nsites = 0;
     for (uint32_t k = r->xhead[pg]; k;) {
         uint32_t idx = k - 1;
         k = m->slot_xnext[idx];
@@ -493,10 +498,15 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         if (site) {
             uint32_t insn = 0x14000000u | (uint32_t)((m->slot_stub[idx] - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
-            hv_jit_finish(&m->jit, site, 1);
+            sites[nsites++] = site;
+            if (nsites == sizeof sites / sizeof sites[0]) {
+                hv_jit_finish_words(&m->jit, sites, nsites);
+                nsites = 0;
+            }
         }
         m->nxchained--;
     }
+    if (nsites) hv_jit_finish_words(&m->jit, sites, nsites);
     r->xhead[pg] = 0;
     pthread_mutex_unlock(&m->tr_mu);
     /* The indirect-branch cache may lead into the stale blocks: drop those entries (or, without HV_IJC_PAGES, the

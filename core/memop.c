@@ -316,8 +316,8 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
             return 1;
         }
         int rc = 0;
+        HvRam *ram = hv_ram_lookup(cpu->m, pa);
         if (cpu->m->stats_interval) {
-            HvRam *ram = hv_ram_lookup(cpu->m, pa);
             uint64_t inpage = va & ((1ull << HV_TLB_PAGE_BITS) - 1);
             int why = !ram ? 0 : write && ram->code_pages[(pa - ram->pa) >> HV_TLB_PAGE_BITS] ? 1
                     : inpage + len > (1ull << HV_TLB_PAGE_BITS) - HV_TLB_ADJ ? 2 : had_entry == 0 ? 3 : had_entry == 2 ? 5 : 4;
@@ -335,8 +335,17 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
                 }
             }
         }
-        if (hv_phys_ptr(cpu->m, pa, chunk)) {
-            rc = write ? hv_phys_write(cpu->m, pa, b, chunk) : hv_phys_read(cpu->m, pa, b, chunk);
+        if (ram && pa + chunk - ram->pa <= ram->size) {
+            uint64_t off = pa - ram->pa;
+            if (!write) {
+                memcpy(b, ram->host + off, chunk);
+            } else if (!ram->readonly && !cpu->m->watch_pa &&
+                       (off >> HV_TLB_PAGE_BITS) == ((off + chunk - 1) >> HV_TLB_PAGE_BITS) &&
+                       !ram->code_pages[off >> HV_TLB_PAGE_BITS]) {
+                memcpy(ram->host + off, b, chunk);
+            } else {
+                rc = hv_phys_write(cpu->m, pa, b, chunk);
+            }
         } else {
             for (uint32_t off = 0; off < chunk && !rc; off += 8) { /* MMIO: at most 8 bytes at a time */
                 uint32_t piece = chunk - off < 8 ? chunk - off : 8;
@@ -411,7 +420,7 @@ static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t 
         *mmio_pa = pa;
         return 0;
     }
-    *host = hv_phys_ptr(cpu->m, pa, bytes);
+    *host = (ram && pa + bytes - ram->pa <= ram->size) ? (ram->host + (pa - ram->pa)) : NULL;
     if (*host) {
         /* Same rule as other writes: drop translations made from this page. */
         uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
@@ -458,6 +467,28 @@ static uint64_t atomic_result(int aop, int size, uint64_t old, uint64_t s) {
     }
 }
 
+static int atomic_host_fast(void *p, int size, int aop, uint64_t s, uint64_t *old_out) {
+#define DO_ATOMIC_OP(fn, arg)                                                                \
+    do {                                                                                     \
+        switch (size) {                                                                      \
+        case 0: *old_out = fn((uint8_t *)p, (uint8_t)(arg), __ATOMIC_SEQ_CST); break;        \
+        case 1: *old_out = fn((uint16_t *)p, (uint16_t)(arg), __ATOMIC_SEQ_CST); break;      \
+        case 2: *old_out = fn((uint32_t *)p, (uint32_t)(arg), __ATOMIC_SEQ_CST); break;      \
+        default: *old_out = fn((uint64_t *)p, (arg), __ATOMIC_SEQ_CST); break;               \
+        }                                                                                    \
+        return 1;                                                                            \
+    } while (0)
+    switch (aop) {
+    case 0: DO_ATOMIC_OP(__atomic_fetch_add, s);
+    case 1: DO_ATOMIC_OP(__atomic_fetch_and, ~s);
+    case 2: DO_ATOMIC_OP(__atomic_fetch_xor, s);
+    case 3: DO_ATOMIC_OP(__atomic_fetch_or, s);
+    case 8: DO_ATOMIC_OP(__atomic_exchange_n, s);
+    default: return 0;
+    }
+#undef DO_ATOMIC_OP
+}
+
 static int do_atomic(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_t pc) {
     int size = op->size;
     uint32_t bytes = 1u << size;
@@ -481,8 +512,10 @@ static int do_atomic(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_
         return 0;
     }
     if (host) {
-        old = load_host(host, size);
-        while (!cas_host(host, size, &old, atomic_result(op->atomic_op, size, old, s))) {
+        if (!atomic_host_fast(host, size, op->atomic_op, s, &old)) {
+            old = load_host(host, size);
+            while (!cas_host(host, size, &old, atomic_result(op->atomic_op, size, old, s))) {
+            }
         }
     } else {
         old = 0;
@@ -582,7 +615,10 @@ static int do_vector(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_
     uint32_t ebytes = 1u << op->size;
     if (op->store) {
         uint32_t off = 0;
-        if (op->kind == HV_MEM_VEC_MULTI) {
+        if (op->kind == HV_MEM_VEC_MULTI && op->selem == 1) {
+            uint32_t vbytes = op->vq ? 16u : 8u;
+            for (int r = 0; r < op->rpt; r++, off += vbytes) memcpy(buf + off, vreg(cpu, op->rt + r), vbytes);
+        } else if (op->kind == HV_MEM_VEC_MULTI) {
             uint32_t elements = (op->vq ? 16 : 8) / ebytes;
             for (int r = 0; r < op->rpt; r++)
                 for (uint32_t e = 0; e < elements; e++)
@@ -596,7 +632,14 @@ static int do_vector(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_
     }
     if (hv_vmem_xfer(cpu, va, buf, op->bytes, 0, el, pc)) return 1;
     uint32_t off = 0;
-    if (op->kind == HV_MEM_VEC_MULTI) {
+    if (op->kind == HV_MEM_VEC_MULTI && op->selem == 1) {
+        uint32_t vbytes = op->vq ? 16u : 8u;
+        for (int r = 0; r < op->rpt; r++, off += vbytes) {
+            uint8_t *d = vreg(cpu, op->rt + r);
+            memcpy(d, buf + off, vbytes);
+            if (!op->vq) memset(d + 8, 0, 8);
+        }
+    } else if (op->kind == HV_MEM_VEC_MULTI) {
         uint32_t elements = (op->vq ? 16 : 8) / ebytes;
         for (int r = 0; r < op->rpt; r++)
             for (uint32_t e = 0; e < elements; e++)
@@ -646,7 +689,7 @@ static void pred_stat(HvCpu *cpu, const HvMemOp *op, uint64_t va, uint64_t pc, i
 }
 
 int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc) {
-    cpu->m->access_pc = pc;
+    if (cpu->m->log >= 3 || cpu->m->watch_pa) cpu->m->access_pc = pc;
     HvMemOp op;
     if (hv_mem_decode(insn, &op) != 0) {
         hv_raise_undef(cpu, pc);
