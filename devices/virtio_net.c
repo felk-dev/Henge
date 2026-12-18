@@ -12,8 +12,12 @@
 
 static void notify(HvVirtio *v, int q) {
     HvVirtioNet *n = v->dev;
-    if (q != TXQ) return; /* new receive buffers: nothing waiting to deliver */
-    static HvVirtqElem e;
+    if (q == RXQ) {
+        if (n->rx_ready) n->rx_ready(n->opaque);
+        return;
+    }
+    if (q != TXQ) return;
+    HvVirtqElem e;
     static uint8_t frame[MAX_FRAME];
     int any = 0;
     while (hv_virtq_pop(v, q, &e) > 0) {
@@ -26,13 +30,12 @@ static void notify(HvVirtio *v, int q) {
     if (any) hv_virtio_interrupt(v);
 }
 
-int hv_virtio_net_receive(HvVirtioNet *n, const uint8_t *frame, uint32_t len) {
+int hv_virtio_net_receive_batch(HvVirtioNet *n, const uint8_t *frame, uint32_t len) {
     HvVirtio *v = &n->vio;
-    static HvVirtqElem e;
+    HvVirtqElem e;
     if (!(v->status & 4) || !v->q[RXQ].enabled || hv_virtq_pop(v, RXQ, &e) <= 0) return 0;
     if (hv_virtq_writable(&e) < HDR_LEN + len) { /* too small for it: drop the frame, return the buffer */
         hv_virtq_push(v, RXQ, &e, 0);
-        hv_virtio_interrupt(v);
         n->rx_dropped++;
         return 1;
     }
@@ -41,8 +44,17 @@ int hv_virtio_net_receive(HvVirtioNet *n, const uint8_t *frame, uint32_t len) {
     hv_virtq_write(v, &e, 0, hdr, HDR_LEN);
     hv_virtq_write(v, &e, HDR_LEN, frame, len);
     hv_virtq_push(v, RXQ, &e, HDR_LEN + len);
-    hv_virtio_interrupt(v);
     n->rx_frames++;
+    return 1;
+}
+
+void hv_virtio_net_rx_flush(HvVirtioNet *n) {
+    hv_virtio_interrupt(&n->vio);
+}
+
+int hv_virtio_net_receive(HvVirtioNet *n, const uint8_t *frame, uint32_t len) {
+    if (!hv_virtio_net_receive_batch(n, frame, len)) return 0;
+    hv_virtio_net_rx_flush(n);
     return 1;
 }
 

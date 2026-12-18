@@ -51,6 +51,7 @@ typedef struct {
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
+    uint8_t in_cold;    /* emitted while writing the cold part (e.g., plain group fallback copies) */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -239,6 +240,7 @@ static void put_lit(Emit *e, int reg, uint64_t value) {
 static void put_ool(Emit *e, Ool o) {
     o.at = e->n - 1; /* the branch just emitted */
     o.site = e->cur_pc;
+    o.in_cold = (uint8_t)(e->in_cold && !e->flat);
     e->ool[e->nool++] = o;
 }
 
@@ -588,6 +590,7 @@ static void translate_copy(Emit *e, uint32_t insn) {
     uint32_t fields = hv_gpr_fields(insn);
     if (!fields) {
         put(e, insn);
+        e->u_live = e->u_prev;
         return;
     }
     int stolen[4] = {-1, -1, -1, -1}; /* per field: the guest register to rename, or -1 */
@@ -604,6 +607,7 @@ static void translate_copy(Emit *e, uint32_t insn) {
     }
     if (!any) {
         put(e, insn);
+        e->u_live = e->u_prev;
         return;
     }
     /* One scratch per distinct stolen register; x6, x7 and x15 use their own host register. */
@@ -664,7 +668,9 @@ static void put_const_to(Emit *e, int rd, uint64_t value) {
 static void translate_pcrel(Emit *e, uint32_t insn, uint64_t pc) {
     int64_t imm = sext(((insn >> 5) & 0x7ffff) << 2 | ((insn >> 29) & 3), 21);
     uint64_t value = (insn >> 31) ? (pc & ~0xfffull) + ((uint64_t)imm << 12) : pc + imm;
-    put_const_to(e, insn & 0x1f, value);
+    int rd = insn & 0x1f;
+    put_const_to(e, rd, value);
+    if (rd == 31 || !is_stolen(rd)) e->u_live = e->u_prev;
 }
 
 /* Bits 54..48 take bit 55's value. Guest pointers are never signed, so for a
@@ -1614,6 +1620,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         translate_pac(e, insn);
         return 0;
     case HV_INSN_PREFETCH:
+        e->u_live = e->u_prev;
         return 0;
     case HV_INSN_LOAD_LITERAL:
     case HV_INSN_MEMORY:
@@ -1789,7 +1796,8 @@ static uint32_t link_site(Emit *e, uint32_t at) {
     return at;
 }
 
-/* Written in the cold part; everything it branches back to is in the hot one. */
+/* Written in the cold part; everything it branches back to is in the hot one
+   (except OOL entries emitted inside cold group copies, tracked via o->in_cold). */
 static void emit_ool(Emit *e) {
     for (uint32_t i = 0; i < e->nool; i++) {
         Ool *o = &e->ool[i];
@@ -1798,9 +1806,9 @@ static void emit_ool(Emit *e) {
         if (refill && !e->flat) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             put(e, B_OP);
-            plink(e, retry, 1, o->retry, 0);
+            plink(e, retry, 1, o->retry, o->in_cold);
         }
-        uint32_t site_at = link_site(e, o->at);
+        uint32_t site_at = o->in_cold ? (link_here(e, o->at, 1), o->at) : link_site(e, o->at);
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
             put(e, LDR_X(o->u, o->t, o->tag_off));
             put(e, SUB_X(o->u, o->addr, o->u));
@@ -1808,12 +1816,12 @@ static void emit_ool(Emit *e) {
             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
             put(e, CBNZ_X(o->u) | 2u << 5); /* cbnz u, +2: a real miss */
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->at + 1, 0);
+            plink(e, e->n - 1, 1, o->at + 1, o->in_cold);
         }
         if (o->kind == OOL_GROUP) {
             unspill(e, o->restore, o->nrestore);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, 0);
+            plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, !e->flat);
             continue;
         }
         if (refill) {
@@ -1824,7 +1832,7 @@ static void emit_ool(Emit *e) {
             unspill(e, o->restore, o->nrestore);
             put_helper_refill(e, o->pc, o->insn, o->rflags, retry);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->join, 0);
+            plink(e, e->n - 1, 1, o->join, o->in_cold);
             continue;
         }
         unspill(e, o->restore, o->nrestore);
@@ -1840,7 +1848,7 @@ static void emit_ool(Emit *e) {
         } else {
             put_helper(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS : HV_OP_MEM);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->join, 0);
+            plink(e, e->n - 1, 1, o->join, o->in_cold);
         }
     }
 }
@@ -1948,7 +1956,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     }
 }
 
-/* After the block: each live group's plain copy. Returns -1 if they do not fit. */
+/* In the cold part (so fallback copies never dilute hot I-cache density): each live group's plain copy. Returns -1 if they do not fit. */
 static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_t ntrans) {
     e->nogroup = 1;
     for (uint32_t k = 0; k < e->ngrp; k++) {
@@ -1957,14 +1965,14 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
         for (uint32_t i = g->first; i <= end; i++) {
-            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nfix + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
+            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nfix + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 64 > MAX_RELS) return -1;
             e->cur_pc = va + 4ull * i;
             e->cur_i = i;
             e->u_prev = e->u_live = 0;
             if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
         }
         put(e, B_OP);
-        patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
+        plink(e, e->n - 1, !e->flat, e->after[end], 0);
     }
     return 0;
 }
@@ -1972,8 +1980,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup);
 
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
-    /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
-       plain copies make the code about 15% bigger, so the JIT region fills sooner). */
+    /* HV_GROUPS=1: group accesses (plain fallback copies live in cold code so hot density stays high). */
     if (hv_knob[HV_K_GROUPS] && translate_emit(m, b, code, avail, 0) == 0) return 0;
     return translate_emit(m, b, code, avail, 1);
 }
@@ -2019,8 +2026,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;
     uint32_t inline_words = e->n;
-    if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     cold_on(e);
+    if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     emit_ool(e);
     if (m->stats_interval) {
         m->stats.words_inline += inline_words;

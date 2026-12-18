@@ -31,6 +31,8 @@ static void knobs_init(void) {
        since 2026-11-09: a checked skip on the phone found a kept user entry out of date (a stack page, no mapping),
        the stale state that flush exists to retire (xnu reusing a hardware ASID, which can leave every process's kept
        entries stale, not just the incoming one's). It was worth ~3% on a process-spawn loop; not worth guest memory. */
+    if (!getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = 1;
+    if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
 }
@@ -97,8 +99,9 @@ static int init_rest(HvMachine *m) {
        a JIT check of 200 recompiled functions correct; bench times the same within noise). */
     hv_knob[HV_K_IJCPAGES] = getenv("HV_IJC_PAGES") ? atoi(getenv("HV_IJC_PAGES")) : 1;
     hv_knob[HV_K_DNSPROXY] = getenv("HV_DNS_PROXY") ? atoi(getenv("HV_DNS_PROXY")) : 1;
-    /* So the tests can run the translator these ways too (the iOS and --phone paths read them in knobs_init). */
-    if (getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = atoi(getenv("HV_SUPERBLOCKS"));
+    /* Enable superblocks and cold-placed grouped TLB coalescing by default (overridable via HV_SUPERBLOCKS=0 / HV_GROUPS=0). */
+    hv_knob[HV_K_SUPERBLOCKS] = getenv("HV_SUPERBLOCKS") ? atoi(getenv("HV_SUPERBLOCKS")) : 1;
+    hv_knob[HV_K_GROUPS] = getenv("HV_GROUPS") ? atoi(getenv("HV_GROUPS")) : 1;
     /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
        on the phone, Golden Gate's boot and login send 80-240K such accesses a second to the helper without it. It
        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
