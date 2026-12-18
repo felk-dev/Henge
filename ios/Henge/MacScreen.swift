@@ -1,10 +1,23 @@
 import SwiftUI
 import UIKit
 
+private final class MacTextPos: UITextPosition {
+    let offset: Int
+    init(_ offset: Int) { self.offset = offset }
+}
+
+private final class MacTextRange: UITextRange {
+    let range: NSRange
+    init(_ range: NSRange) { self.range = range }
+    override var start: UITextPosition { MacTextPos(range.location) }
+    override var end: UITextPosition { MacTextPos(range.location + range.length) }
+    override var isEmpty: Bool { range.length == 0 }
+}
+
 /// A Mac app's screen (Mac apps with windows, experimental): the windows Henge's AppKit hands over, scaled to fit,
 /// with the Mac's pointer drawn over them, fingers as a trackpad (or, in touch mode, as a mouse where they land), and
 /// the iOS keyboard as a Mac keyboard.
-final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
+final class MacScreenUIView: UIView, UITextInput, UIGestureRecognizerDelegate {
     private let stage = CALayer()
     private var holders: [CALayer] = []
     var screen = CGSize(width: 1180, height: 680)
@@ -160,6 +173,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func padTapped(_ g: UITapGestureRecognizer) {
+        resetIME()
         let quick = Date().timeIntervalSince(lastTap) < 0.4 && hypot(cursor.x - lastTapAt.x, cursor.y - lastTapAt.y) < 6
         let clicks: Int32 = quick ? 2 : 1
         lastTap = Date()
@@ -169,6 +183,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func padRightTapped(_ g: UITapGestureRecognizer) {
+        resetIME()
         pointerEvent(3)
         pointerEvent(4)
     }
@@ -311,6 +326,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
+        resetIME()
         let p = g.location(in: self)
         mouse(5, p, clicks: 0)
         mouse(1, p)
@@ -410,25 +426,194 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     override var canBecomeFirstResponder: Bool { true }
     var hasText: Bool { true }
+    var autocorrectionType: UITextAutocorrectionType = .no
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    var spellCheckingType: UITextSpellCheckingType = .no
+    var smartQuotesType: UITextSmartQuotesType = .no
+    var smartDashesType: UITextSmartDashesType = .no
+
+    private var imeText = " "
+    private var imeSelected = NSRange(location: 1, length: 0)
+    private var imeMarked: NSRange?
+    private var imePassedKeys: Set<UIKeyboardHIDUsage> = []
+    var markedTextStyle: [NSAttributedString.Key: Any]?
+    weak var inputDelegate: UITextInputDelegate?
+    lazy var tokenizer: UITextInputTokenizer = UITextInputStringTokenizer(textInput: self)
+
+    var beginningOfDocument: UITextPosition { MacTextPos(0) }
+    var endOfDocument: UITextPosition { MacTextPos((imeText as NSString).length) }
+    var markedTextRange: UITextRange? { imeMarked.map { MacTextRange($0) } }
+    var selectedTextRange: UITextRange? {
+        get { MacTextRange(imeSelected) }
+        set {
+            guard let r = newValue as? MacTextRange else { return }
+            let len = (imeText as NSString).length
+            let loc = min(r.range.location, len)
+            imeSelected = NSRange(location: loc, length: min(r.range.length, len - loc))
+        }
+    }
+
+    private func resetIME() {
+        guard imeMarked != nil else { return }
+        inputDelegate?.textWillChange(self)
+        imeText = " "
+        imeMarked = nil
+        imeSelected = NSRange(location: 1, length: 0)
+        inputDelegate?.textDidChange(self)
+        henge_tl_app_unmark_text()
+    }
+
+    func text(in range: UITextRange) -> String? {
+        guard let r = (range as? MacTextRange)?.range else { return nil }
+        let ns = imeText as NSString
+        guard r.location <= ns.length else { return "" }
+        return ns.substring(with: NSRange(location: r.location, length: min(r.length, ns.length - r.location)))
+    }
+
+    func replace(_ range: UITextRange, withText text: String) {
+        guard let mr = range as? MacTextRange else { return }
+        if imeMarked != nil {
+            imeText = " "
+            imeMarked = nil
+            imeSelected = NSRange(location: 1, length: 0)
+            if !text.isEmpty {
+                text.withCString { henge_tl_app_insert_text($0) }
+            } else {
+                henge_tl_app_set_marked_text("", 0, 0)
+            }
+            return
+        }
+        if !text.isEmpty {
+            insertText(text)
+        } else if mr.range.length > 0 {
+            deleteBackward()
+        }
+    }
+
+    func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        let s = markedText ?? ""
+        let len = (s as NSString).length
+        if len == 0 {
+            imeText = " "
+            imeMarked = nil
+            imeSelected = NSRange(location: 1, length: 0)
+            henge_tl_app_set_marked_text("", 0, 0)
+            return
+        }
+        imeText = " " + s
+        imeMarked = NSRange(location: 1, length: len)
+        let loc = max(0, min(selectedRange.location, len))
+        let selLen = max(0, min(selectedRange.length, len - loc))
+        imeSelected = NSRange(location: 1 + loc, length: selLen)
+        s.withCString { henge_tl_app_set_marked_text($0, Int32(loc), Int32(selLen)) }
+    }
+
+    func unmarkText() {
+        guard imeMarked != nil else { return }
+        imeText = " "
+        imeMarked = nil
+        imeSelected = NSRange(location: 1, length: 0)
+        henge_tl_app_unmark_text()
+    }
+
+    func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
+        let len = (imeText as NSString).length
+        let a = (fromPosition as? MacTextPos)?.offset ?? 0
+        let b = (toPosition as? MacTextPos)?.offset ?? 0
+        let lo = max(0, min(a, b)), hi = min(len, max(a, b))
+        return MacTextRange(NSRange(location: lo, length: hi - lo))
+    }
+
+    func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
+        guard let p = position as? MacTextPos else { return nil }
+        let n = p.offset + offset
+        guard n >= 0 && n <= (imeText as NSString).length else { return nil }
+        return MacTextPos(n)
+    }
+
+    func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
+        let delta = (direction == .left || direction == .up) ? -offset : offset
+        return self.position(from: position, offset: delta)
+    }
+
+    func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
+        let a = (position as? MacTextPos)?.offset ?? 0
+        let b = (other as? MacTextPos)?.offset ?? 0
+        if a < b { return .orderedAscending }
+        if a > b { return .orderedDescending }
+        return .orderedSame
+    }
+
+    func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
+        ((toPosition as? MacTextPos)?.offset ?? 0) - ((from as? MacTextPos)?.offset ?? 0)
+    }
+
+    func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
+        (direction == .left || direction == .up) ? range.start : range.end
+    }
+
+    func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
+        let toPos = (direction == .left || direction == .up) ? beginningOfDocument : endOfDocument
+        return textRange(from: position, to: toPos)
+    }
+
+    func baseWritingDirection(for position: UITextPosition, in direction: UITextStorageDirection) -> NSWritingDirection {
+        .leftToRight
+    }
+
+    func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
+
+    func firstRect(for range: UITextRange) -> CGRect {
+        let p = layer.convert(cursor, from: stage)
+        return CGRect(x: p.x, y: p.y, width: 2, height: 18)
+    }
+
+    func caretRect(for position: UITextPosition) -> CGRect {
+        let p = layer.convert(cursor, from: stage)
+        return CGRect(x: p.x, y: p.y, width: 2, height: 18)
+    }
+
+    func selectionRects(for range: UITextRange) -> [UITextSelectionRect] { [] }
+    func closestPosition(to point: CGPoint) -> UITextPosition? { endOfDocument }
+    func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? { range.end }
+    func characterRange(at point: CGPoint) -> UITextRange? { selectedTextRange }
 
     func insertText(_ text: String) {
+        let wasMarked = (imeMarked != nil)
         let held = sticky.flags
-        for ch in text {
-            var s = String(ch)
-            if s == "\n" { key(36, "\r", flags: held); continue }
-            let (code, shift) = MacKeys.code(for: ch)
-            var flags = held | (shift ? 1 << 17 : 0)
-            // With Command or Control held the key's plain character, as AppKit's key equivalents expect (⌘L, ⌃A);
-            // Shift held from the row makes a letter a capital.
-            if held & (1 << 20 | 1 << 18) != 0 { s = s.lowercased() }
-            else if held & (1 << 17) != 0 { s = s.uppercased(); flags |= 1 << 17 }
-            key(code, s, flags: flags)
+        imeText = " "
+        imeMarked = nil
+        imeSelected = NSRange(location: 1, length: 0)
+        if text == "\n" {
+            if wasMarked { henge_tl_app_unmark_text() }
+            key(36, "\r", flags: held)
+        } else if wasMarked || (held == 0 && !text.allSatisfy(\.isASCII)) {
+            text.withCString { henge_tl_app_insert_text($0) }
+        } else {
+            for ch in text {
+                var s = String(ch)
+                if s == "\n" { key(36, "\r", flags: held); continue }
+                let (code, shift) = MacKeys.code(for: ch)
+                var flags = held | (shift ? 1 << 17 : 0)
+                // With Command or Control held the key's plain character, as AppKit's key equivalents expect (⌘L, ⌃A);
+                // Shift held from the row makes a letter a capital.
+                if held & (1 << 20 | 1 << 18) != 0 { s = s.lowercased() }
+                else if held & (1 << 17) != 0 { s = s.uppercased(); flags |= 1 << 17 }
+                key(code, s, flags: flags)
+            }
         }
         sticky.clear()
     }
 
     func deleteBackward() {
-        key(51, "\u{7f}", flags: sticky.flags)
+        if imeMarked != nil {
+            imeText = " "
+            imeMarked = nil
+            imeSelected = NSRange(location: 1, length: 0)
+            henge_tl_app_set_marked_text("", 0, 0)
+        } else {
+            key(51, "\u{7f}", flags: sticky.flags)
+        }
         sticky.clear()
     }
 
@@ -439,12 +624,26 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         }
     }
 
+    private func shouldUseSystemIME(_ k: UIKey) -> Bool {
+        if k.modifierFlags.contains(.command) || k.modifierFlags.contains(.control) || k.modifierFlags.contains(.alternate) {
+            return false
+        }
+        if imeMarked != nil { return true }
+        guard MacKeys.special[k.keyCode] == nil, let lang = textInputMode?.primaryLanguage else { return false }
+        return lang.hasPrefix("ko") || lang.hasPrefix("ja") || lang.hasPrefix("zh")
+    }
+
     /// A hardware keyboard: every key with its Mac key code, held as long as it is held, with its modifiers (Command
-    /// shortcuts included). Not passed on, so the text path (insertText) doesn't type it a second time.
+    /// shortcuts included). Passed to UIKit's IME when composing CJK/Korean so native syllable composition works.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var rest = Set<UIPress>()
         for p in presses {
             guard let k = p.key, let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
+            if shouldUseSystemIME(k) {
+                imePassedKeys.insert(k.keyCode)
+                rest.insert(p)
+                continue
+            }
             henge_tl_app_key(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
         }
         if !rest.isEmpty { super.pressesBegan(rest, with: event) }
@@ -454,6 +653,10 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         var rest = Set<UIPress>()
         for p in presses {
             guard let k = p.key, let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
+            if imePassedKeys.remove(k.keyCode) != nil {
+                rest.insert(p)
+                continue
+            }
             henge_tl_app_key(0, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
         }
         if !rest.isEmpty { super.pressesEnded(rest, with: event) }

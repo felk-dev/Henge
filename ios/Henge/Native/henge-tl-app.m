@@ -1,5 +1,7 @@
 /* Mac apps with windows (experimental): an AppKit app loaded by Henge's translation layer and run on the main thread
    against Henge's AppKit (tl/shim/appkit), its windows shown by MacScreenView (Swift) through the calls below. */
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
@@ -154,6 +156,49 @@ void henge_tl_app_set_screen(double width, double height, double scale) {
 
 void henge_tl_app_on_change(void (*callback)(void)) { g_changed = callback; }
 
+#if !TARGET_OS_OSX
+static void keep_prewarmed_font(CFMutableArrayRef arr, CTFontRef f) {
+    if (!f) return;
+    CFCharacterSetRef cs = CTFontCopyCharacterSet(f);
+    if (cs) CFRelease(cs);
+    CGFontRef cg = CTFontCopyGraphicsFont(f, NULL);
+    if (cg) CGFontRelease(cg);
+    CFArrayAppendValue(arr, f);
+    CFRelease(f);
+}
+
+static void prewarm_system_fonts(void) {
+    static CFMutableArrayRef kept;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        kept = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+        static NSString *const names[] = {
+            @"AppleSDGothicNeo-Regular",
+            @"AppleSDGothicNeo-Medium",
+            @"AppleSDGothicNeo-SemiBold",
+            @"AppleSDGothicNeo-Bold",
+            @"HelveticaNeue",
+            @"AppleColorEmoji",
+        };
+        for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+            keep_prewarmed_font(kept, CTFontCreateWithName((__bridge CFStringRef)names[i], 13, NULL));
+
+        NSString *samples = @"\uD55C\uAE00\u65E5\u672C\u8A9E\u4E2D\u6587\U0001F600";
+        static const CFRange ranges[] = {{0, 2}, {2, 3}, {5, 2}, {7, 2}};
+        static const CTFontUIFontType uiTypes[] = {kCTFontUIFontSystem, kCTFontUIFontEmphasizedSystem};
+        for (size_t u = 0; u < 2; u++) {
+            CTFontRef base = CTFontCreateUIFontForLanguage(uiTypes[u], 13, NULL);
+            if (!base) continue;
+            for (size_t r = 0; r < sizeof ranges / sizeof ranges[0]; r++) {
+                CTFontRef sub = CTFontCreateForString(base, (__bridge CFStringRef)samples, ranges[r]);
+                keep_prewarmed_font(kept, sub);
+            }
+            keep_prewarmed_font(kept, base);
+        }
+    });
+}
+#endif
+
 int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
     @autoreleasepool {
         if (atomic_load(&henge_tl_ran)) return snprintf(err, errlen, "One Mac app per launch: quit Henge (swipe it away) and open it again."), -1;
@@ -187,6 +232,7 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
         /* AppKit's font methods onto UIKit's font class (only those it lacks), now that a Mac app runs. Not on a Mac:
            there CoreText fonts are plain CF objects, and macOS's UIFoundation would take them for AppKit's. */
         hk_font_adopt(nil);
+        prewarm_system_fonts();
         hk_surfaces_as_images(); /* a compositor's IOSurface frames, shown */
         hk_layer_autoresizing(); /* and layers sized by their autoresizing masks, as on a Mac */
 #else
@@ -351,6 +397,49 @@ void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsig
     if (!w) return;
     NSString *c = chars ? @(chars) : @"";
     hk_post_key(w, down ? NSEventTypeKeyDown : NSEventTypeKeyUp, keycode, c, c, flags);
+}
+
+static id active_text_client(void) {
+    NSTextInputContext *ctx = [NSTextInputContext currentInputContext];
+    id client = ctx.client;
+    if (client) return client;
+    NSWindow *w = NSApp.keyWindow ?: shown().lastObject;
+    id r = w.firstResponder;
+    SEL ins = NSSelectorFromString(@"insertText:replacementRange:");
+    SEL mrk = NSSelectorFromString(@"setMarkedText:selectedRange:replacementRange:");
+    if (r && ([r respondsToSelector:ins] || [r respondsToSelector:mrk])) return r;
+    return nil;
+}
+
+void henge_tl_app_insert_text(const char *utf8) {
+    if (!utf8 || !*utf8) return;
+    id client = active_text_client();
+    SEL sel = NSSelectorFromString(@"insertText:replacementRange:");
+    if (client && [client respondsToSelector:sel]) {
+        ((void (*)(id, SEL, id, NSRange))objc_msgSend)(client, sel, @(utf8), NSMakeRange(NSNotFound, 0));
+        return;
+    }
+    henge_tl_app_key(1, 0, utf8, 0);
+    henge_tl_app_key(0, 0, utf8, 0);
+}
+
+void henge_tl_app_set_marked_text(const char *utf8, int sel_loc, int sel_len) {
+    id client = active_text_client();
+    SEL sel = NSSelectorFromString(@"setMarkedText:selectedRange:replacementRange:");
+    if (!client || ![client respondsToSelector:sel]) return;
+    NSString *s = utf8 ? @(utf8) : @"";
+    NSInteger len_total = (NSInteger)s.length;
+    NSInteger loc = sel_loc < 0 ? len_total : (sel_loc > len_total ? len_total : sel_loc);
+    NSInteger len = sel_len < 0 ? 0 : (loc + sel_len > len_total ? len_total - loc : sel_len);
+    ((void (*)(id, SEL, id, NSRange, NSRange))objc_msgSend)(
+        client, sel, s, NSMakeRange((NSUInteger)loc, (NSUInteger)len), NSMakeRange(NSNotFound, 0));
+}
+
+void henge_tl_app_unmark_text(void) {
+    id client = active_text_client();
+    SEL sel = NSSelectorFromString(@"unmarkText");
+    if (client && [client respondsToSelector:sel])
+        ((void (*)(id, SEL))objc_msgSend)(client, sel);
 }
 
 /* ---- the menu bar's menus, for MacScreenView's menu button ---- */

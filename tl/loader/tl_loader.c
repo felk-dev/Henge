@@ -3040,6 +3040,30 @@ static int rt_munmap(void *addr, size_t len) {
     return munmap(addr, len);
 }
 
+static void *room_place_spare(size_t len, int prot, int flags) {
+    size_t alen = (len + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
+    if (!alen) return NULL;
+    size_t align = TL_PAGE;
+    while (align * 2 <= alen && align < ((size_t)2 << 30)) align *= 2;
+    uint8_t *c = spare_alloc(alen, align, 0);
+    if (!c && align > ((size_t)16 << 20)) {
+        size_t a2 = align > ((size_t)256 << 20) ? ((size_t)256 << 20) : ((size_t)16 << 20);
+        c = spare_alloc(alen, a2, 0);
+    }
+    if (!c) return NULL;
+    if (room_still_held(c, alen)) {
+        void *sr = mmap(c, len, prot, flags | MAP_FIXED, -1, 0);
+        if (sr == c) {
+            static int logged;
+            if (logged++ < 24)
+                tl_log("a %.3f GB mapping at %p in spare room (keeping OS VA free)", (double)len / (1 << 30), c);
+            return c;
+        }
+    }
+    spare_release_only(c, alen);
+    return NULL;
+}
+
 static void *rt_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     if (g_host && g_host->ios_kernel_rules && (prot & PROT_EXEC)) {
         tl_log("refused an executable mapping (iOS)");
@@ -3049,6 +3073,11 @@ static void *rt_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t 
     if (g_host && g_host->high_rooms && len >= ((size_t)4 << 30) && prot == PROT_NONE && (flags & MAP_ANON) &&
         !(flags & MAP_FIXED)) {
         void *r = room_place(len);
+        if (r) return r;
+    }
+    if (g_host && g_host->high_rooms && len >= ((size_t)16 << 20) && len < ((size_t)4 << 30) &&
+        (flags & MAP_ANON) && !(flags & MAP_FIXED)) {
+        void *r = room_place_spare(len, prot, flags);
         if (r) return r;
     }
     uint64_t max = max_map_bytes();
