@@ -334,6 +334,8 @@ final class MacScreenUIView: UIView, UIGestureRecognizerDelegate {
         imeView.reloadInputViews()
     }
 
+    func discardMarkedTextFromAppKit() { imeView.discardMarkedTextFromAppKit() }
+
     /// Above the iOS keyboard, the Mac's keys it lacks: esc, tab, the modifiers (held for the next key) and arrows.
     let sticky = MacStickyKeys()
     private lazy var keyRow: UIHostingController<MacKeyRow> = {
@@ -432,6 +434,8 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
     private var kdObserver: NSObjectProtocol?
 
     private var isInternalUpdate = false
+    private var inAppKitCall = false
+    private var compositionEpoch: UInt64 = 0
     private var editDepth = 0
     private var deferredSyncScheduled = false
     private var lastCommitted = " "
@@ -544,6 +548,33 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
         performTextEdit { super.replace(range, withText: text) }
     }
 
+    func discardMarkedTextFromAppKit() {
+        guard markedTextRange != nil || !lastMarked.isEmpty else { return }
+        let epoch = compositionEpoch
+        let reset = { [weak self] in
+            guard let self else { return }
+            guard self.compositionEpoch == epoch && (self.markedTextRange != nil || !self.lastMarked.isEmpty) else { return }
+            self.isInternalUpdate = true
+            defer { self.isInternalUpdate = false }
+            self.deferredSyncScheduled = false
+            self.inputDelegate?.selectionWillChange(self)
+            self.inputDelegate?.textWillChange(self)
+            if self.markedTextRange != nil { super.unmarkText() }
+            self.text = " "
+            self.selectedRange = NSRange(location: 1, length: 0)
+            self.lastCommitted = " "
+            self.lastMarked = ""
+            self.lastMarkedSel = NSRange(location: 0, length: 0)
+            self.inputDelegate?.textDidChange(self)
+            self.inputDelegate?.selectionDidChange(self)
+        }
+        if editDepth > 0 || inAppKitCall {
+            DispatchQueue.main.async(execute: reset)
+        } else {
+            reset()
+        }
+    }
+
     func commitAndReset() {
         if markedTextRange != nil { unmarkText() }
         if !lastMarked.isEmpty {
@@ -608,17 +639,21 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
         }
         let deletedCount = oldChars.count - common
         let insertedStr = String(newChars[common...])
-        let hadMarked = !lastMarked.isEmpty
+        let prevMarked = lastMarked
+        let hadMarked = !prevMarked.isEmpty
         let held = sticky?.flags ?? 0
 
         lastCommitted = newCommitted
         lastMarked = newMarked
         lastMarkedSel = newMarkedSel
 
+        inAppKitCall = true
+        defer { inAppKitCall = false }
+
         var emitted = false
         if deletedCount > 0 {
             if hadMarked {
-                henge_tl_app_set_marked_text("", 0, 0)
+                prevMarked.withCString { henge_tl_app_set_marked_text("", 0, 0, $0) }
             }
             let needsSyncBS = !insertedStr.isEmpty || !newMarked.isEmpty
             for _ in 0..<deletedCount {
@@ -630,22 +665,29 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
             }
             emitted = true
             if !insertedStr.isEmpty {
-                emitInsertedText(insertedStr, hadMarked: false, held: held)
+                emitInsertedText(insertedStr, hadMarked: false, prevMarked: "", held: held)
             }
             if !newMarked.isEmpty {
-                newMarked.withCString { henge_tl_app_set_marked_text($0, Int32(newMarkedSel.location), Int32(newMarkedSel.length)) }
+                compositionEpoch &+= 1
+                newMarked.withCString { henge_tl_app_set_marked_text($0, Int32(newMarkedSel.location), Int32(newMarkedSel.length), "") }
             }
         } else if !insertedStr.isEmpty {
-            emitInsertedText(insertedStr, hadMarked: hadMarked, held: held)
+            emitInsertedText(insertedStr, hadMarked: hadMarked, prevMarked: prevMarked, held: held)
             emitted = true
             if !newMarked.isEmpty {
-                newMarked.withCString { henge_tl_app_set_marked_text($0, Int32(newMarkedSel.location), Int32(newMarkedSel.length)) }
+                compositionEpoch &+= 1
+                newMarked.withCString { henge_tl_app_set_marked_text($0, Int32(newMarkedSel.location), Int32(newMarkedSel.length), "") }
             }
         } else {
             if !newMarked.isEmpty {
-                newMarked.withCString { henge_tl_app_set_marked_text($0, Int32(newMarkedSel.location), Int32(newMarkedSel.length)) }
+                compositionEpoch &+= 1
+                newMarked.withCString { s in
+                    prevMarked.withCString { p in
+                        henge_tl_app_set_marked_text(s, Int32(newMarkedSel.location), Int32(newMarkedSel.length), p)
+                    }
+                }
             } else if hadMarked {
-                henge_tl_app_set_marked_text("", 0, 0)
+                prevMarked.withCString { henge_tl_app_set_marked_text("", 0, 0, $0) }
             }
         }
 
@@ -672,18 +714,23 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
         }
     }
 
-    private func emitInsertedText(_ inserted: String, hadMarked: Bool, held: UInt) {
+    private func emitInsertedText(_ inserted: String, hadMarked: Bool, prevMarked: String, held: UInt) {
         let segments = inserted.split(separator: "\n", omittingEmptySubsequences: false)
         for (i, seg) in segments.enumerated() {
             if i > 0 {
                 if hadMarked && i == 1 && segments[0].isEmpty {
-                    henge_tl_app_set_marked_text("", 0, 0)
+                    henge_tl_app_set_marked_text("", 0, 0, "")
                 }
                 Self.sendKey(36, "\r", flags: held)
             }
             if !seg.isEmpty {
                 if (hadMarked && i == 0) || (held == 0 && !seg.allSatisfy(\.isASCII)) {
-                    String(seg).withCString { henge_tl_app_insert_text($0) }
+                    let prev = (hadMarked && i == 0) ? prevMarked : ""
+                    String(seg).withCString { s in
+                        prev.withCString { p in
+                            henge_tl_app_insert_text(s, p)
+                        }
+                    }
                 } else {
                     for ch in seg {
                         Self.sendASCIIChar(ch, held: held)
@@ -1048,6 +1095,7 @@ struct MacAppScreen: View {
         // 2x at most: the Mac's screen is shown scaled down to fit, and the app draws in software
         henge_tl_app_set_screen(screen.width, screen.height, min(UIScreen.main.scale, 2))
         henge_tl_app_on_change { MacScreenHub.shared.view?.refresh() }
+        henge_tl_app_on_discard_marked_text { MacScreenHub.shared.view?.discardMarkedTextFromAppKit() }
         let path = app.url.path
         HengeLog.log("macapps", "opening \(app.name) with windows (\(path))")
         let failure: String? = await Task.detached(priority: .userInitiated) {

@@ -6,6 +6,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -23,6 +24,7 @@ static TlImage *g_exe;
 static NSString *g_app;
 static NSArray<NSString *> *g_args;
 static void (*g_changed)(void);
+static void (*g_discard_marked)(void);
 static HKPresenter g_presenter = {{1180, 680}, 3, NULL};
 
 static void log_line(const char *line) { fprintf(stderr, "%s\n", line); }
@@ -155,6 +157,33 @@ void henge_tl_app_set_screen(double width, double height, double scale) {
 }
 
 void henge_tl_app_on_change(void (*callback)(void)) { g_changed = callback; }
+void henge_tl_app_on_discard_marked_text(void (*callback)(void)) { g_discard_marked = callback; }
+
+static void ime_diag(const char *fmt, ...) {
+    static int count;
+    if (count >= 80) return;
+    count++;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "henge: tl: ime: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+static id active_text_client(void);
+
+static void on_discard_marked(void) {
+    id client = active_text_client();
+    BOOL hasMarked = NO;
+    if (client) {
+        SEL hm = NSSelectorFromString(@"hasMarkedText");
+        if ([client respondsToSelector:hm])
+            hasMarked = ((BOOL (*)(id, SEL))objc_msgSend)(client, hm);
+    }
+    ime_diag("discard cls=%s hasMarked=%d", client ? object_getClassName(client) : "(nil)", hasMarked ? 1 : 0);
+    if (g_discard_marked) g_discard_marked();
+}
 
 #if !TARGET_OS_OSX
 static void keep_prewarmed_font(CFMutableArrayRef arr, CTFontRef f) {
@@ -228,6 +257,7 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
         host.high_rooms = henge_ios_take_high_room(host.high_room, host.high_room_bytes); /* Chromium's large reservations */
         g_presenter.window_changed = window_changed;
         hk_set_presenter(&g_presenter);
+        hk_on_discard_marked_text(on_discard_marked);
 #if !TARGET_OS_OSX
         /* AppKit's font methods onto UIKit's font class (only those it lacks), now that a Mac app runs. Not on a Mac:
            there CoreText fonts are plain CF objects, and macOS's UIFoundation would take them for AppKit's. */
@@ -424,7 +454,30 @@ static void log_ime_client_once(id client) {
     }
 }
 
-void henge_tl_app_insert_text(const char *utf8) {
+static BOOL client_committed_prev_range(id client, NSString *prev, NSRange *out_range) {
+    if (!client || !prev.length) return NO;
+    SEL hm = NSSelectorFromString(@"hasMarkedText");
+    if (![client respondsToSelector:hm]) return NO;
+    if (((BOOL (*)(id, SEL))objc_msgSend)(client, hm)) return NO;
+    SEL selRange = NSSelectorFromString(@"selectedRange");
+    SEL subSel = NSSelectorFromString(@"attributedSubstringForProposedRange:actualRange:");
+    if (![client respondsToSelector:selRange] || ![client respondsToSelector:subSel]) return NO;
+    NSRange sel = ((NSRange (*)(id, SEL))objc_msgSend)(client, selRange);
+    if (sel.location == NSNotFound || sel.location < prev.length) return NO;
+    NSRange req = NSMakeRange(sel.location - prev.length, prev.length);
+    NSRange actual = NSMakeRange(NSNotFound, 0);
+    id sub = ((id (*)(id, SEL, NSRange, NSRange *))objc_msgSend)(client, subSel, req, &actual);
+    NSString *subStr = [sub isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)sub string]
+                     : [sub isKindOfClass:[NSString class]] ? (NSString *)sub : nil;
+    if (!subStr || ![subStr isEqualToString:prev]) return NO;
+    if (out_range) {
+        NSUInteger selLen = sel.length == NSNotFound ? 0 : sel.length;
+        *out_range = NSMakeRange(req.location, prev.length + selLen);
+    }
+    return YES;
+}
+
+void henge_tl_app_insert_text(const char *utf8, const char *prev_marked) {
     if (!utf8 || !*utf8) return;
     NSString *s = [NSString stringWithUTF8String:utf8];
     if (!s.length) return;
@@ -432,25 +485,56 @@ void henge_tl_app_insert_text(const char *utf8) {
     log_ime_client_once(client);
     SEL sel = NSSelectorFromString(@"insertText:replacementRange:");
     if (client && [client respondsToSelector:sel]) {
-        ((void (*)(id, SEL, id, NSRange))objc_msgSend)(client, sel, s, NSMakeRange(NSNotFound, 0));
+        NSRange repl = NSMakeRange(NSNotFound, 0);
+        NSString *prev = (prev_marked && *prev_marked) ? [NSString stringWithUTF8String:prev_marked] : nil;
+        NSRange stale = NSMakeRange(NSNotFound, 0);
+        if (client_committed_prev_range(client, prev, &stale)) {
+            if ([s isEqualToString:prev]) {
+                ime_diag("insert skip-dup cls=%s prevLen=%lu sLen=%lu stale=(%lu,%lu)",
+                         object_getClassName(client), (unsigned long)prev.length, (unsigned long)s.length,
+                         (unsigned long)stale.location, (unsigned long)stale.length);
+                return;
+            } else if ([s hasPrefix:prev]) {
+                s = [s substringFromIndex:prev.length];
+                ime_diag("insert strip-prefix cls=%s prevLen=%lu remLen=%lu stale=(%lu,%lu)",
+                         object_getClassName(client), (unsigned long)prev.length, (unsigned long)s.length,
+                         (unsigned long)stale.location, (unsigned long)stale.length);
+                if (!s.length) return;
+            } else {
+                repl = stale;
+                ime_diag("insert replace-stale cls=%s prevLen=%lu sLen=%lu repl=(%lu,%lu)",
+                         object_getClassName(client), (unsigned long)prev.length, (unsigned long)s.length,
+                         (unsigned long)repl.location, (unsigned long)repl.length);
+            }
+        }
+        ((void (*)(id, SEL, id, NSRange))objc_msgSend)(client, sel, s, repl);
         return;
     }
     henge_tl_app_key(1, 0, utf8, 0);
     henge_tl_app_key(0, 0, utf8, 0);
 }
 
-void henge_tl_app_set_marked_text(const char *utf8, int sel_loc, int sel_len) {
+void henge_tl_app_set_marked_text(const char *utf8, int sel_loc, int sel_len, const char *prev_marked) {
     id client = active_text_client();
     log_ime_client_once(client);
     SEL sel = NSSelectorFromString(@"setMarkedText:selectedRange:replacementRange:");
     if (!client || ![client respondsToSelector:sel]) return;
     NSString *s = utf8 ? [NSString stringWithUTF8String:utf8] : @"";
     if (!s) s = @"";
+    NSRange repl = NSMakeRange(NSNotFound, 0);
+    NSString *prev = (prev_marked && *prev_marked) ? [NSString stringWithUTF8String:prev_marked] : nil;
+    NSRange stale = NSMakeRange(NSNotFound, 0);
+    if (client_committed_prev_range(client, prev, &stale)) {
+        repl = stale;
+        ime_diag("setMarked replace-stale cls=%s prevLen=%lu sLen=%lu repl=(%lu,%lu)",
+                 object_getClassName(client), (unsigned long)prev.length, (unsigned long)s.length,
+                 (unsigned long)repl.location, (unsigned long)repl.length);
+    }
     NSInteger len_total = (NSInteger)s.length;
     NSInteger loc = sel_loc < 0 ? len_total : (sel_loc > len_total ? len_total : sel_loc);
     NSInteger len = sel_len < 0 ? 0 : (loc + sel_len > len_total ? len_total - loc : sel_len);
     ((void (*)(id, SEL, id, NSRange, NSRange))objc_msgSend)(
-        client, sel, s, NSMakeRange((NSUInteger)loc, (NSUInteger)len), NSMakeRange(NSNotFound, 0));
+        client, sel, s, NSMakeRange((NSUInteger)loc, (NSUInteger)len), repl);
 }
 
 void henge_tl_app_unmark_text(void) {

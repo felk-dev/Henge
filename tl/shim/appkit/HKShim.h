@@ -708,6 +708,7 @@ id hk_font_adopt(id obj);
 - (void)discardMarkedText;
 - (void)invalidateCharacterCoordinates;
 @end
+void hk_on_discard_marked_text(void (*cb)(void));
 
 @interface NSCell : HKShimObject <NSCopying>
 - (instancetype)initTextCell:(NSString *)string;

@@ -41,6 +41,8 @@ int henge_tl_ran_program(void);
 void henge_tl_app_set_screen(double width, double height, double scale);
 /* Called on the main thread whenever a window appears, goes, or changes. */
 void henge_tl_app_on_change(void (*callback)(void));
+/* Called on the main thread when the guest app tells AppKit to discard marked text. */
+void henge_tl_app_on_discard_marked_text(void (*callback)(void));
 /* Loads the app (any thread; it takes a while for a big one). 0, or -1 with a reason in err. */
 int henge_tl_app_load(const char *app_path, char *err, size_t errlen);
 /* Runs the app's main on the calling thread, which must be the main thread; returns when the app quits. */
@@ -60,8 +62,8 @@ void henge_tl_app_scroll(double x, double y, double dx, double dy, int phase);
 void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsigned long flags);
 void henge_tl_app_key_sync(int down, unsigned short keycode, const char *chars, unsigned long flags);
 /* IME composition / direct text insertion into the active AppKit NSTextInputClient (Korean/CJK). */
-void henge_tl_app_insert_text(const char *utf8);
-void henge_tl_app_set_marked_text(const char *utf8, int sel_loc, int sel_len);
+void henge_tl_app_insert_text(const char *utf8, const char *prev_marked);
+void henge_tl_app_set_marked_text(const char *utf8, int sel_loc, int sel_len, const char *prev_marked);
 void henge_tl_app_unmark_text(void);
 void henge_tl_app_backspace_sync(void);
 /* The app's menu bar menus, for the screen's menu button (a Mac app's menu bar has no place on iOS): a retained

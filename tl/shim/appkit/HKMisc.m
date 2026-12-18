@@ -1035,6 +1035,8 @@ static NSDate *g_launch_date;
 }
 
 static __weak NSTextInputContext *g_active_context;
+static void (*g_on_discard_marked)(void);
+void hk_on_discard_marked_text(void (*cb)(void)) { g_on_discard_marked = cb; }
 
 + (NSTextInputContext *)currentInputContext {
     NSTextInputContext *c = g_active_context;
@@ -1061,9 +1063,7 @@ static __weak NSTextInputContext *g_active_context;
 - (NSArray<NSString *> *)allowedInputSourceLocales { return _allowedLocales; }
 - (void)setAllowedInputSourceLocales:(NSArray<NSString *> *)locales { _allowedLocales = [locales copy]; }
 - (void)discardMarkedText {
-    id c = _client;
-    if ([c respondsToSelector:@selector(hasMarkedText)] && [c hasMarkedText] && [c respondsToSelector:@selector(unmarkText)])
-        [c unmarkText];
+    if (g_on_discard_marked) g_on_discard_marked();
 }
 - (void)invalidateCharacterCoordinates {}
 - (void)textInputClientWillStartScrollingOrZooming {}

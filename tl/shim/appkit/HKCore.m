@@ -963,8 +963,18 @@ static void restack(void) {
     g_main = self;
     [self becomeMainWindow];
 }
-- (void)becomeKeyWindow { [self hk_post:@"NSWindowDidBecomeKeyNotification"]; }
+- (void)becomeKeyWindow {
+    if ([_firstResponder isKindOfClass:[NSView class]]) {
+        NSTextInputContext *ctx = [(id)_firstResponder inputContext];
+        if (ctx) [ctx activate];
+    }
+    [self hk_post:@"NSWindowDidBecomeKeyNotification"];
+}
 - (void)resignKeyWindow {
+    if ([_firstResponder isKindOfClass:[NSView class]]) {
+        NSTextInputContext *ctx = ((NSView *)_firstResponder)->_inputContext;
+        if (ctx) [ctx deactivate];
+    }
     if (g_key == self) g_key = nil;
     [self hk_post:@"NSWindowDidResignKeyNotification"];
 }
@@ -1002,12 +1012,25 @@ static void restack(void) {
 /* ---- first responder and events ---- */
 - (BOOL)makeFirstResponder:(NSResponder *)responder {
     if (responder == _firstResponder) return YES;
-    if (_firstResponder && ![_firstResponder resignFirstResponder]) return NO;
+    NSResponder *old = _firstResponder;
+    if (old && ![old resignFirstResponder]) return NO;
     if (responder && responder != self && ![responder becomeFirstResponder]) {
+        if (g_key == self && [old isKindOfClass:[NSView class]]) {
+            NSTextInputContext *oldCtx = ((NSView *)old)->_inputContext;
+            if (oldCtx) [oldCtx deactivate];
+        }
         _firstResponder = nil;
         return NO;
     }
+    if ([old isKindOfClass:[NSView class]]) {
+        NSTextInputContext *oldCtx = ((NSView *)old)->_inputContext;
+        if (oldCtx) [oldCtx deactivate];
+    }
     _firstResponder = responder == self ? nil : responder;
+    if (g_key == self && [_firstResponder isKindOfClass:[NSView class]]) {
+        NSTextInputContext *newCtx = [(id)_firstResponder inputContext];
+        if (newCtx) [newCtx activate];
+    }
     return YES;
 }
 
