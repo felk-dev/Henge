@@ -13,13 +13,17 @@ TP="$ROOT/third_party"
 if [ "$1" = mac ]; then
     BUILD="$ROOT/build/mac-restore"
     SDKNAME=macosx
-    CC=(xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0)
-    CMAKE_TARGET=(-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0)
+    SDK="$(xcrun --sdk $SDKNAME --show-sdk-path)"
+    CC_BIN="$(xcrun --sdk $SDKNAME --find clang)"
+    CC=("$CC_BIN" -arch arm64 -target arm64-apple-macos14.0)
+    CMAKE_TARGET=(-DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_C_COMPILER="$CC_BIN" -DCMAKE_C_FLAGS="-target arm64-apple-macos14.0 -isysroot $SDK")
 else
     BUILD="$ROOT/build/ios"
     SDKNAME=iphoneos
-    CC=(xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0)
-    CMAKE_TARGET=(-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0)
+    SDK="$(xcrun --sdk $SDKNAME --show-sdk-path)"
+    CC_BIN="$(xcrun --sdk $SDKNAME --find clang)"
+    CC=("$CC_BIN" -arch arm64 -target arm64-apple-ios17.0)
+    CMAKE_TARGET=(-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_C_COMPILER="$CC_BIN" -DCMAKE_C_FLAGS="-target arm64-apple-ios17.0 -isysroot $SDK")
 fi
 if [ "${HENGE_SKIP_RESTORE_REBUILD:-0}" = "1" ] && [ -s "$BUILD/libhengerestore.a" ]; then
     ls -la "$BUILD/libhengerestore.a"
@@ -27,7 +31,6 @@ if [ "${HENGE_SKIP_RESTORE_REBUILD:-0}" = "1" ] && [ -s "$BUILD/libhengerestore.
 fi
 OUT="$BUILD/restore"
 DEPS="$BUILD/deps"
-SDK="$(xcrun --sdk $SDKNAME --show-sdk-path)"
 CC+=(-isysroot "$SDK")
 mkdir -p "$OUT"
 COMMON=(-O2 -w -DHAVE_CONFIG_H -I"$TP/restore_config" -I"$TP" -I"$TP/libusb-1.0" -I"$TP/curl_include"
@@ -53,7 +56,7 @@ compile() { # name extra-flags... -- files...
 
 # libzip: cmake makes its config headers and the library.
 if [ ! -f "$DEPS/libzip/lib/libzip.a" ]; then
-    cmake -S "$TP/libzip" -B "$DEPS/libzip" "${CMAKE_TARGET[@]}" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET cmake -S "$TP/libzip" -B "$DEPS/libzip" "${CMAKE_TARGET[@]}" -DCMAKE_OSX_ARCHITECTURES=arm64 \
         -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
         -DZLIB_INCLUDE_DIR="$SDK/usr/include" -DZLIB_LIBRARY="$SDK/usr/lib/libz.tbd" -DENABLE_COMMONCRYPTO=OFF \
         -DENABLE_GNUTLS=OFF -DENABLE_MBEDTLS=OFF -DENABLE_OPENSSL=OFF -DENABLE_WINDOWS_CRYPTO=OFF -DENABLE_BZIP2=OFF \
@@ -83,4 +86,11 @@ compile hengeobjc -fobjc-arc -- "$ROOT/host/curl_shim.m"
 rm -f "$BUILD/libhengerestore.a"
 xcrun --sdk $SDKNAME libtool -static -no_warning_for_no_symbols -o "$BUILD/libhengerestore.a" \
     "${OBJS[@]}" "$DEPS/libzip/lib/libzip.a" 2>&1 | grep -v 'same member name' || true
+if [ "$SDKNAME" = iphoneos ]; then
+    if otool -l "$BUILD/libhengerestore.a" | grep -qiE '^[[:space:]]*platform[[:space:]]+(1|6|macos|maccatalyst)([[:space:]]|$)'; then
+        echo "ERROR: non-iOS object detected in $BUILD/libhengerestore.a" >&2
+        otool -l "$BUILD/libhengerestore.a" | grep -iE '^[[:space:]]*platform[[:space:]]+' | sort | uniq -c >&2
+        exit 1
+    fi
+fi
 ls -la "$BUILD/libhengerestore.a"
