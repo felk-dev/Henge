@@ -10,6 +10,7 @@
 #include <mach-o/fixup-chains.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
+#include <mach/vm_map.h>
 #include <pthread.h>
 #include <sys/sysctl.h>
 #include <dispatch/dispatch.h>
@@ -2757,9 +2758,131 @@ static int g_room_nused;
 static uint8_t *g_room_pools; /* where the first 32 GB block went: the next 16 GB block overlaps it */
 /* Never-used tops of the big blocks (PartitionAlloc's second pool, Oilpan's cage), for small reservations once the
    held room is full: their owners use them from the bottom, and reach their top half only past 8 GB. */
+#define TL_MAX_SPARE_USED 4096
 static TlRoomUse g_room_spare[4];
 static int g_room_nspare;
+static TlRoomUse g_spare_used[TL_MAX_SPARE_USED];
+static int g_nspare_used;
 static pthread_mutex_t g_room_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uintptr_t align_up_mask(uintptr_t v, size_t align, uintptr_t mask) {
+    if (align < TL_PAGE) align = TL_PAGE;
+    v = (v + (uintptr_t)align - 1) & ~((uintptr_t)align - 1);
+    if (mask) {
+        for (int k = 0; k < 64 && (v & mask); k++) {
+            uintptr_t b = v & mask;
+            uintptr_t step = b & (~b + 1);
+            if (step < (uintptr_t)align) step = (uintptr_t)align;
+            uintptr_t next = (v + step) & ~(step - 1);
+            next = (next + (uintptr_t)align - 1) & ~((uintptr_t)align - 1);
+            if (next <= v) return UINTPTR_MAX;
+            v = next;
+        }
+        if (v & mask) return UINTPTR_MAX;
+    }
+    return v;
+}
+
+static uint8_t *spare_alloc_locked(size_t len, size_t align, uintptr_t mask) {
+    len = (len + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
+    if (!len || g_nspare_used >= TL_MAX_SPARE_USED) return NULL;
+    if (align < TL_PAGE) align = TL_PAGE;
+    for (int z = 0; z < g_room_nspare; z++) {
+        uint8_t *zlo = g_room_spare[z].at, *zhi = zlo + g_room_spare[z].len;
+        uintptr_t c = align_up_mask((uintptr_t)zlo, align, mask);
+        while ((uintptr_t)zhi >= len && c <= (uintptr_t)zhi - len && c != UINTPTR_MAX) {
+            int clash = 0;
+            for (int i = 0; i < g_nspare_used; i++) {
+                uintptr_t u0 = (uintptr_t)g_spare_used[i].at;
+                uintptr_t u1 = u0 + g_spare_used[i].len;
+                if (c < u1 && u0 < c + len) {
+                    c = align_up_mask(u1, align, mask);
+                    clash = 1;
+                    break;
+                }
+            }
+            if (!clash) {
+                g_spare_used[g_nspare_used++] = (TlRoomUse){(uint8_t *)c, len};
+                return (uint8_t *)c;
+            }
+        }
+    }
+    return NULL;
+}
+
+static uint8_t *spare_alloc(size_t len, size_t align, uintptr_t mask) {
+    pthread_mutex_lock(&g_room_lock);
+    uint8_t *c = spare_alloc_locked(len, align, mask);
+    pthread_mutex_unlock(&g_room_lock);
+    return c;
+}
+
+static void spare_remove_locked(uint8_t *addr, size_t len) {
+    uintptr_t a0 = (uintptr_t)addr, a1 = a0 + len;
+    for (int i = 0; i < g_nspare_used; ) {
+        uintptr_t u0 = (uintptr_t)g_spare_used[i].at;
+        uintptr_t u1 = u0 + g_spare_used[i].len;
+        if (a1 <= u0 || a0 >= u1) {
+            i++;
+            continue;
+        }
+        if (a0 <= u0 && a1 >= u1) {
+            g_spare_used[i] = g_spare_used[--g_nspare_used];
+        } else if (a0 <= u0) {
+            g_spare_used[i].at = (uint8_t *)a1;
+            g_spare_used[i].len = (size_t)(u1 - a1);
+            i++;
+        } else if (a1 >= u1) {
+            g_spare_used[i].len = (size_t)(a0 - u0);
+            i++;
+        } else {
+            g_spare_used[i].len = (size_t)(a0 - u0);
+            if (g_nspare_used < TL_MAX_SPARE_USED)
+                g_spare_used[g_nspare_used++] = (TlRoomUse){(uint8_t *)a1, (size_t)(u1 - a1)};
+            i++;
+        }
+    }
+}
+
+static void spare_release_only(uint8_t *addr, size_t len) {
+    pthread_mutex_lock(&g_room_lock);
+    spare_remove_locked(addr, len);
+    pthread_mutex_unlock(&g_room_lock);
+}
+
+static int spare_in_any_zone_locked(uintptr_t a0, uintptr_t a1) {
+    for (int z = 0; z < g_room_nspare; z++) {
+        uintptr_t zlo = (uintptr_t)g_room_spare[z].at;
+        uintptr_t zhi = zlo + g_room_spare[z].len;
+        if (a0 >= zlo && a1 <= zhi) return 1;
+    }
+    return 0;
+}
+
+static int spare_unmap_if_owned(void *addr, size_t len) {
+    if (!g_host || !g_host->high_rooms || !len) return 0;
+    uintptr_t a0 = (uintptr_t)addr & ~(uintptr_t)(TL_PAGE - 1);
+    uintptr_t a1 = ((uintptr_t)addr + len + (TL_PAGE - 1)) & ~(uintptr_t)(TL_PAGE - 1);
+    if (a1 <= a0) return 0;
+    pthread_mutex_lock(&g_room_lock);
+    int owned = spare_in_any_zone_locked(a0, a1);
+    int has_used = 0;
+    if (owned) {
+        for (int i = 0; i < g_nspare_used; i++) {
+            uintptr_t u0 = (uintptr_t)g_spare_used[i].at;
+            uintptr_t u1 = u0 + g_spare_used[i].len;
+            if (a0 < u1 && u0 < a1) { has_used = 1; break; }
+        }
+    }
+    pthread_mutex_unlock(&g_room_lock);
+    if (!owned || !has_used) return 0;
+    /* Keep the outer PROT_NONE reservation intact while dropping backing pages, then free the slot. */
+    (void)mmap((void *)a0, (size_t)(a1 - a0), PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    pthread_mutex_lock(&g_room_lock);
+    spare_remove_locked((uint8_t *)a0, (size_t)(a1 - a0));
+    pthread_mutex_unlock(&g_room_lock);
+    return 1;
+}
 
 static int room_held(uint8_t *at, size_t len) {
     for (int i = 0; i < g_host->high_rooms; i++) {
@@ -2822,6 +2945,7 @@ static void *room_place_prot(size_t len, int prot) {
     uint8_t *at = NULL, *map = NULL;
     size_t maplen = len;
     const char *how = "";
+    int from_spare = 0;
     pthread_mutex_lock(&g_room_lock);
     uint8_t *first = (uint8_t *)(((uintptr_t)lo + align - 1) & ~(uintptr_t)(align - 1));
     if (len == ((size_t)16 << 30) && g_room_pools) {
@@ -2852,21 +2976,14 @@ static void *room_place_prot(size_t len, int prot) {
                 at = map = c;
                 room_use(c, len);
             }
-        static TlRoomUse spare_used[16];
-        static int nspare_used;
-        for (int z = 0; z < g_room_nspare && !at && len < ((size_t)4 << 30) && !slack; z++) {
-            uint8_t *zlo = g_room_spare[z].at, *zhi = zlo + g_room_spare[z].len;
+        if (!at && len < ((size_t)4 << 30) && !slack) {
             size_t a = align > ((size_t)256 << 20) ? ((size_t)256 << 20) : align;
             if (len < ((size_t)256 << 20) && a > ((size_t)16 << 20)) a = (size_t)16 << 20;
-            for (uint8_t *c = (uint8_t *)(((uintptr_t)zlo + a - 1) & ~(uintptr_t)(a - 1)); c + len <= zhi && !at; c += a) {
-                int clash = 0;
-                for (int i = 0; i < nspare_used && !clash; i++)
-                    clash = c < spare_used[i].at + spare_used[i].len && spare_used[i].at < c + len;
-                if (!clash) {
-                    at = map = c;
-                    if (nspare_used < 16) spare_used[nspare_used++] = (TlRoomUse){c, len};
-                    how = " (over a big block's never-used top)";
-                }
+            uint8_t *sc = spare_alloc_locked(len, a, 0);
+            if (sc) {
+                at = map = sc;
+                from_spare = 1;
+                how = " (over a big block's never-used top)";
             }
         }
     }
@@ -2895,10 +3012,12 @@ static void *room_place_prot(size_t len, int prot) {
         return NULL;
     }
     if (!room_still_held(map, maplen)) {
+        if (from_spare) spare_release_only(map, maplen);
         tl_log("a %.1f GB reservation: the held room at %p is no longer empty; not placed", (double)len / (1 << 30), map);
         return NULL;
     }
     void *r = mmap(map, maplen, prot, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (from_spare && r != map) spare_release_only(map, maplen);
     tl_log("a %.3f GB reservation at %p in the held room%s%s: %s", (double)len / (1 << 30), at, how,
            slack ? " (its alignment slack left out)" : "", r == map ? "placed" : strerror(errno));
     if (r == map && slack) {
@@ -2918,6 +3037,7 @@ static int rt_munmap(void *addr, size_t len) {
                 return 0; /* the slack of a reservation placed exactly: never mapped for it */
             }
         pthread_mutex_unlock(&g_room_lock);
+        if (spare_unmap_if_owned(addr, len)) return 0;
     }
     return munmap(addr, len);
 }
@@ -2966,6 +3086,18 @@ static void *rt_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t 
         log_free_address_space();
         errno = ENOMEM;
     }
+    if (r == MAP_FAILED && errno == ENOMEM && g_host && g_host->high_rooms && !(flags & MAP_FIXED) && len > 0) {
+        size_t alen = (len + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
+        uint8_t *c = spare_alloc(alen, TL_PAGE, 0);
+        if (c) {
+            if (room_still_held(c, alen)) {
+                void *sr = mmap(c, len, prot, flags | MAP_FIXED, fd, off);
+                if (sr == c) return c;
+            }
+            spare_release_only(c, alen);
+        }
+        errno = ENOMEM;
+    }
     if (r == MAP_FAILED && len < ((size_t)1 << 30) && g_host && g_host->high_rooms) {
         static int said;
         if (said++ < 20) tl_log("a %.1f MB mapping (prot %d, flags %#x, at %p) failed: %s", (double)len / (1 << 20), prot, flags, addr, strerror(errno));
@@ -2981,6 +3113,110 @@ static void *rt_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t 
     }
     return r;
 }
+
+static size_t spare_align_for_mask(vm_address_t mask) {
+    size_t align = TL_PAGE;
+    if (mask && (mask & (mask + 1)) == 0) {
+        while (align <= (size_t)mask && align < ((size_t)256 << 20)) align <<= 1;
+    }
+    return align;
+}
+
+static kern_return_t rt_vm_map(vm_map_t map, vm_address_t *addr, vm_size_t size, vm_address_t mask, int flags,
+                               mem_entry_name_port_t obj, memory_object_offset_t off, boolean_t copy, vm_prot_t cur,
+                               vm_prot_t max_prot, vm_inherit_t inh) {
+    uint64_t max = max_map_bytes();
+    if (max && (uint64_t)size > max) {
+        tl_log("refused a %llu GB VM map (TL_MAX_MAP_GB)", (unsigned long long)(size >> 30));
+        return KERN_NO_SPACE;
+    }
+    kern_return_t kr = vm_map(map, addr, size, mask, flags, obj, off, copy, cur, max_prot, inh);
+    if (kr == KERN_NO_SPACE && map == mach_task_self() && (flags & VM_FLAGS_ANYWHERE) && g_host && g_host->high_rooms && size > 0) {
+        size_t alen = ((size_t)size + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
+        uint8_t *c = spare_alloc(alen, spare_align_for_mask(mask), (uintptr_t)mask);
+        if (c) {
+            if (room_still_held(c, alen)) {
+                vm_address_t fixed = (vm_address_t)c;
+                int fflags = (flags & ~VM_FLAGS_ANYWHERE) | VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE;
+                kr = vm_map(map, &fixed, size, 0, fflags, obj, off, copy, cur, max_prot, inh);
+                if (kr == KERN_SUCCESS) {
+                    *addr = fixed;
+                    static int n;
+                    if (n++ < 16) tl_log("vm_map rescued %.1f KB at %p in spare room", (double)size / 1024.0, (void *)fixed);
+                    return KERN_SUCCESS;
+                }
+            }
+            spare_release_only(c, alen);
+        }
+    }
+    return kr;
+}
+
+static kern_return_t rt_vm_allocate(vm_map_t map, vm_address_t *addr, vm_size_t size, int flags) {
+    uint64_t max = max_map_bytes();
+    if (max && (uint64_t)size > max) {
+        tl_log("refused a %llu GB VM allocation (TL_MAX_MAP_GB)", (unsigned long long)(size >> 30));
+        return KERN_NO_SPACE;
+    }
+    kern_return_t kr = vm_allocate(map, addr, size, flags);
+    if (kr == KERN_NO_SPACE && map == mach_task_self() && (flags & VM_FLAGS_ANYWHERE) && g_host && g_host->high_rooms && size > 0) {
+        size_t alen = ((size_t)size + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
+        uint8_t *c = spare_alloc(alen, TL_PAGE, 0);
+        if (c) {
+            if (room_still_held(c, alen)) {
+                void *mr = mmap(c, alen, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (mr == c) {
+                    *addr = (vm_address_t)c;
+                    static int n;
+                    if (n++ < 16) tl_log("vm_allocate rescued %.1f KB at %p in spare room", (double)size / 1024.0, (void *)c);
+                    return KERN_SUCCESS;
+                }
+            }
+            spare_release_only(c, alen);
+        }
+    }
+    return kr;
+}
+
+static kern_return_t rt_vm_remap(vm_map_t map, vm_address_t *target_addr, vm_size_t size, vm_address_t mask, int flags,
+                                 vm_map_t src_task, vm_address_t src_addr, boolean_t copy, vm_prot_t *cur,
+                                 vm_prot_t *max_prot, vm_inherit_t inh) {
+    kern_return_t kr = vm_remap(map, target_addr, size, mask, flags, src_task, src_addr, copy, cur, max_prot, inh);
+    if (kr == KERN_NO_SPACE && map == mach_task_self() && (flags & VM_FLAGS_ANYWHERE) && g_host && g_host->high_rooms && size > 0) {
+        size_t alen = ((size_t)size + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
+        uint8_t *c = spare_alloc(alen, spare_align_for_mask(mask), (uintptr_t)mask);
+        if (c) {
+            if (room_still_held(c, alen)) {
+                vm_address_t fixed = (vm_address_t)c;
+                int fflags = (flags & ~VM_FLAGS_ANYWHERE) | VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE;
+                kr = vm_remap(map, &fixed, size, 0, fflags, src_task, src_addr, copy, cur, max_prot, inh);
+                if (kr == KERN_SUCCESS) {
+                    *target_addr = fixed;
+                    static int n;
+                    if (n++ < 16) tl_log("vm_remap rescued %.1f KB at %p in spare room", (double)size / 1024.0, (void *)fixed);
+                    return KERN_SUCCESS;
+                }
+            }
+            spare_release_only(c, alen);
+        }
+    }
+    return kr;
+}
+
+static kern_return_t rt_vm_deallocate(vm_map_t map, vm_address_t addr, vm_size_t size) {
+    if (map == mach_task_self() && g_host && g_host->high_rooms && size > 0) {
+        pthread_mutex_lock(&g_room_lock);
+        for (int i = 0; i < g_room_nslack; i++)
+            if ((uint8_t *)addr >= g_room_slack[i].at && (uint8_t *)addr + size <= g_room_slack[i].at + g_room_slack[i].len) {
+                pthread_mutex_unlock(&g_room_lock);
+                return KERN_SUCCESS;
+            }
+        pthread_mutex_unlock(&g_room_lock);
+        if (spare_unmap_if_owned((void *)addr, (size_t)size)) return KERN_SUCCESS;
+    }
+    return vm_deallocate(map, addr, size);
+}
+
 #if TARGET_OS_OSX
 static kern_return_t rt_mach_vm_allocate(vm_map_t map, mach_vm_address_t *addr, mach_vm_size_t size, int flags) {
     uint64_t max = max_map_bytes();
@@ -3079,9 +3315,18 @@ void *tl_runtime_lookup(const char *sym) {
         {"_mmap", (void *)rt_mmap},
         {"_mprotect", (void *)rt_mprotect},
         {"_munmap", (void *)rt_munmap},
+        {"_vm_allocate", (void *)rt_vm_allocate},
+        {"_vm_deallocate", (void *)rt_vm_deallocate},
+        {"_vm_map", (void *)rt_vm_map},
+        {"_vm_remap", (void *)rt_vm_remap},
 #if TARGET_OS_OSX
         {"_mach_vm_allocate", (void *)rt_mach_vm_allocate},
         {"_mach_vm_map", (void *)rt_mach_vm_map},
+#else
+        {"_mach_vm_allocate", (void *)rt_vm_allocate},
+        {"_mach_vm_deallocate", (void *)rt_vm_deallocate},
+        {"_mach_vm_map", (void *)rt_vm_map},
+        {"_mach_vm_remap", (void *)rt_vm_remap},
 #endif
         {"_dlclose", (void *)rt_dlclose},
         {"_dlsym", (void *)rt_dlsym},

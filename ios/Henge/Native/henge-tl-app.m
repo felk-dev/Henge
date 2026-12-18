@@ -124,7 +124,13 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
                trap handler in this process, and the renderer's second enabling would be fatal. */
             [args addObjectsFromArray:@[@"--single-process", @"--disable-features=RemoteCoreAnimationAPI,WebAssemblyTrapHandler"]];
         else
-            [args addObjectsFromArray:@[@"--single-process", @"--disable-features=RemoteCoreAnimationAPI"]];
+            [args addObjectsFromArray:@[
+                @"--single-process", @"--disable-extensions",
+                @"--disable-component-extensions-with-background-pages", @"--disable-default-apps",
+                @"--disable-features=RemoteCoreAnimationAPI,SpareRendererForSitePerProcess,PreloadTopChromeWebUI,"
+                @"WebUIToolbar,WebUIReloadButton,WebUIBackForwardButton,WebUIHomeButton,WebUISplitTabsButton,"
+                @"InitialWebUI,InitialWebUIWithoutExtensions",
+            ]];
         [args addObjectsFromArray:@[
             @"--no-sandbox", @"--test-type", /* no "unsupported command-line flag" bar over the page */
             @"--js-flags=--jitless", @"--use-mock-keychain", @"--no-first-run",
