@@ -17,19 +17,59 @@
 #include <string.h>
 #include <sys/utsname.h>
 
-/* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
-static int cursor_scale(void) {
+#include <stdatomic.h>
+
 #if TARGET_OS_IPHONE
-    NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:@"henge.cursor.scale"];
-    if (saved >= 1 && saved <= 3) return (int)saved;
+static _Atomic int g_cursor_scale_cached = 1;
+static _Atomic int g_cursor_sharp_cached = 1;
+
+static void cursor_prefs_reload(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSInteger saved = [ud integerForKey:@"henge.cursor.scale"];
     static int defaultScale;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static dispatch_once_t scaleOnce;
+    dispatch_once(&scaleOnce, ^{
         struct utsname u;
         uname(&u);
         defaultScale = strncmp(u.machine, "iPad", 4) ? 3 : 1;
     });
-    return defaultScale;
+    int scale = (saved >= 1 && saved <= 3) ? (int)saved : defaultScale;
+    atomic_store_explicit(&g_cursor_scale_cached, scale, memory_order_relaxed);
+
+    id sharpObj = [ud objectForKey:@"henge.cursor.sharp"];
+    int sharp = (sharpObj && [sharpObj respondsToSelector:@selector(boolValue)]) ? ([sharpObj boolValue] ? 1 : 0) : 1;
+    atomic_store_explicit(&g_cursor_sharp_cached, sharp, memory_order_relaxed);
+}
+
+static void cursor_prefs_ensure(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cursor_prefs_reload();
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(NSNotification *note) {
+            (void)note;
+            cursor_prefs_reload();
+        }];
+    });
+}
+#endif
+
+/* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
+static int cursor_scale(void) {
+#if TARGET_OS_IPHONE
+    cursor_prefs_ensure();
+    return atomic_load_explicit(&g_cursor_scale_cached, memory_order_relaxed);
+#else
+    return 1;
+#endif
+}
+
+static int cursor_sharp(void) {
+#if TARGET_OS_IPHONE
+    cursor_prefs_ensure();
+    return atomic_load_explicit(&g_cursor_sharp_cached, memory_order_relaxed);
 #else
     return 1;
 #endif
@@ -126,6 +166,14 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 
 @class HvContext;
 
+#define OBJ_CACHE_SIZE 1024
+
+typedef struct {
+    uint32_t task;
+    uint32_t ref;
+    const void *obj;
+} HvObjCacheEntry;
+
 @interface HvReplay : NSObject {
 @public
     HvPvgLite *lite;
@@ -135,6 +183,11 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, HvObject *> *> *tasks;
     NSMutableDictionary<NSNumber *, id<MTLTexture>> *mapped_textures;
     NSMutableDictionary<NSNumber *, HvObject *> *surfaces;
+    HvObjCacheEntry obj_cache[OBJ_CACHE_SIZE];
+    uint32_t last_task_id;
+    NSMutableDictionary<NSNumber *, HvObject *> *last_task_dict;
+    uint8_t *cmd_scratch;
+    uint32_t cmd_scratch_cap;
     /* Multi-plane surfaces' host IOSurfaces by the guest memory they stand for: each process maps a surface
        under its own mapping id, and what one draws (macOS 27's WebKit draws pages into b3a8 tiles in its GPU
        process) has to be what another reads (WindowServer). */
@@ -285,21 +338,33 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
     if (vm_allocate(mach_task_self(), &base, n << 14, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NO;
     uint32_t *pages = calloc(n, 4);
     hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, pages);
-    for (uint64_t i = 0; i < n; i++) {
+    for (uint64_t i = 0; i < n; ) {
         uint8_t *src = pages[i] ? hv_pvg_lite_page(r->lite, pages[i]) : NULL;
         if (!src) {
             pages[i] = 0;
+            i++;
             continue;
+        }
+        uint64_t run = 1;
+        while (i + run < n && pages[i + run]) {
+            uint8_t *next = hv_pvg_lite_page(r->lite, pages[i + run]);
+            if (!next) {
+                pages[i + run] = 0;
+                break;
+            }
+            if (next != src + (run << 14)) break;
+            run++;
         }
         vm_address_t to = base + (i << 14);
         vm_prot_t cur, max;
-        kern_return_t kr = vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+        kern_return_t kr = vm_remap(mach_task_self(), &to, run << 14, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
         if (kr != KERN_SUCCESS) {
             fprintf(stderr, "hengevm: pvg-metal: vm_remap failed: %d\n", kr);
             vm_deallocate(mach_task_self(), base, n << 14);
             free(pages);
             return NO;
         }
+        i += run;
     }
     free(o->pages);
     o->pages = pages;
@@ -855,7 +920,9 @@ static void sync_iosurface(HvObject *s) {
     /* HV_PVG_HOST_DUMP=prefix (debugging): the host surface as it is just before the guest's pixels go over it,
        for the first few multi-plane surfaces, with its layout in a .txt beside it: did the GPU draw something here
        that this copy throws away? */
-    const char *host_dump = getenv("HV_PVG_HOST_DUMP");
+    static const char *host_dump;
+    static dispatch_once_t host_dump_once;
+    dispatch_once(&host_dump_once, ^{ host_dump = getenv("HV_PVG_HOST_DUMP"); });
     static int host_dumped;
     if (host_dump && s->plane_count && host_dumped < 12) {
         char path[1100];
@@ -895,7 +962,9 @@ static void sync_iosurface(HvObject *s) {
         memcpy(base, from, MIN(s->alloc, IOSurfaceGetAllocSize(s->iosurface)));
     }
     IOSurfaceUnlock(s->iosurface, 0, NULL);
-    const char *dump = getenv("HV_PVG_SURFACE_DUMP");
+    static const char *dump;
+    static dispatch_once_t dump_once;
+    dispatch_once(&dump_once, ^{ dump = getenv("HV_PVG_SURFACE_DUMP"); });
     static int dumped;
     if (dump && s->plane_count && dumped < 6) {
         char path[1100];
@@ -922,7 +991,9 @@ static void sync_iosurface(HvObject *s) {
        macOS 14's driver writes a compact one: u32 allocation at 0x10, width and height << 8 at 0x14 and 0x18, u32 row
        at 0x1c, bytes per pixel at 0x20 (BGRA 1920x1080: 007ec000 00078080 00043880 00001e00 00000004); one plane. */
     BOOL compact = hv_pvg_lite_old_driver(lite) != 0;
-    if (getenv("HV_PVG_DESC_DUMP")) {
+    static int desc_dump = -1;
+    if (desc_dump < 0) desc_dump = getenv("HV_PVG_DESC_DUMP") != NULL;
+    if (desc_dump) {
         fprintf(stderr, "surface-desc %llu:", mapping);
         for (int i = 0; i < 0x200; i += 4) fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", *(const uint32_t *)(desc + i));
         fprintf(stderr, "\n");
@@ -957,13 +1028,20 @@ static void sync_iosurface(HvObject *s) {
         return nil;
     }
     surface->mapped = (uint8_t *)base;
-    for (uint64_t i = 0; i < n; i++) {
-        if (!(pages[i] & 1)) continue;
+    for (uint64_t i = 0; i < n; ) {
+        if (!(pages[i] & 1)) { i++; continue; }
         uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
-        if (!src) continue;
+        if (!src) { i++; continue; }
+        uint64_t run = 1;
+        while (i + run < n && (pages[i + run] & 1)) {
+            uint8_t *next = hv_pvg_lite_phys(lite, (uint64_t)(pages[i + run] & ~1u) << 12, 0x4000);
+            if (!next || next != src + (run << 14)) break;
+            run++;
+        }
         vm_address_t to = base + (i << 14);
         vm_prot_t cur, max;
-        vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+        vm_remap(mach_task_self(), &to, run << 14, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+        i += run;
     }
     surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
                                            deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
@@ -1100,9 +1178,23 @@ static void sync_iosurface(HvObject *s) {
     uint64_t list = hv_pvg_lite_task_objects(lite, task);
     uint32_t e[3];
     if (!list || hv_pvg_lite_task_read(lite, task, list + (uint64_t)ref * 12, e, 12)) return nil;
-    NSMutableDictionary *objs = tasks[@(task)];
-    if (!objs) tasks[@(task)] = objs = [NSMutableDictionary new];
-    HvObject *o = objs[@(ref)];
+    NSMutableDictionary<NSNumber *, HvObject *> *objs = (last_task_dict && last_task_id == task) ? last_task_dict : nil;
+    if (!objs) {
+        objs = tasks[@(task)];
+        if (!objs) tasks[@(task)] = objs = [NSMutableDictionary new];
+        last_task_id = task;
+        last_task_dict = objs;
+    }
+    HvObjCacheEntry *ce = &obj_cache[((task * 2654435761u) ^ ref) & (OBJ_CACHE_SIZE - 1)];
+    HvObject *o = (ce->obj && ce->task == task && ce->ref == ref) ? (__bridge HvObject *)ce->obj : nil;
+    if (!o) {
+        o = objs[@(ref)];
+        if (o) {
+            ce->task = task;
+            ce->ref = ref;
+            ce->obj = (__bridge const void *)o;
+        }
+    }
     if (o && !memcmp(o->entry, e, 12)) {
         /* macOS 14's driver names a surface before it writes the surface's description: try again a while.
            And it reuses surface ids: a texture over a surface that has since been replaced is made again. */
@@ -1115,7 +1207,11 @@ static void sync_iosurface(HvObject *s) {
             HvObject *again = [HvObject new];
             memcpy(again->entry, e, 12);
             again->retries = tries;
+            ce->obj = NULL;
             objs[@(ref)] = again;
+            ce->task = task;
+            ce->ref = ref;
+            ce->obj = (__bridge const void *)again;
             uint64_t at = (uint64_t)e[2] << 32 | e[1];
             [self makeMappedTexture:again at:at task:task];
             static int told;
@@ -1128,7 +1224,11 @@ static void sync_iosurface(HvObject *s) {
     }
     o = [HvObject new];
     memcpy(o->entry, e, 12);
+    ce->obj = NULL;
     objs[@(ref)] = o;
+    ce->task = task;
+    ce->ref = ref;
+    ce->obj = (__bridge const void *)o;
     uint32_t type = e[0] & 0xff, size = e[0] >> 8;
     uint64_t at = (uint64_t)e[2] << 32 | e[1];
     switch (type) {
@@ -2094,7 +2194,9 @@ typedef struct {
         if (!o) continue;
         if (o->mapped) refresh_pages(self, task, o);
         if (o->surface) sync_iosurface(o->surface);
-        if (getenv("HV_PVG_TALLY") && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
+        static int tally_env = -1;
+        if (tally_env < 0) tally_env = getenv("HV_PVG_TALLY") != NULL;
+        if (tally_env && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
             static uint32_t seen[256];
             uint32_t f = res[i * 2 + 1] & 0xff, key = res[i * 2] & 0xff;
             if (seen[key] != f + 1) {
@@ -2123,9 +2225,23 @@ typedef struct {
         memcpy(&off, bufs + b * 16, 8);
         memcpy(&blen, bufs + b * 16 + 8, 8);
         if (blen > (64u << 20) || blen < 8) continue;
-        NSMutableData *copy = [NSMutableData dataWithLength:(NSUInteger)blen];
-        if (hv_pvg_lite_task_read(lite, task, off, copy.mutableBytes, (uint32_t)blen)) { [self complain:@"command buffer unreadable"]; continue; }
-        const uint8_t *p = copy.bytes, *end = p + blen;
+        NSMutableData *huge = nil;
+        uint8_t *buf = NULL;
+        if (blen <= (4u << 20)) {
+            if (blen > cmd_scratch_cap) {
+                uint32_t new_cap = (uint32_t)((blen + 0xfffu) & ~0xfffu);
+                uint8_t *nb = realloc(cmd_scratch, new_cap);
+                if (!nb) continue;
+                cmd_scratch = nb;
+                cmd_scratch_cap = new_cap;
+            }
+            buf = cmd_scratch;
+        } else {
+            huge = [NSMutableData dataWithLength:(NSUInteger)blen];
+            buf = huge.mutableBytes;
+        }
+        if (!buf || hv_pvg_lite_task_read(lite, task, off, buf, (uint32_t)blen)) { [self complain:@"command buffer unreadable"]; continue; }
+        const uint8_t *p = buf, *end = p + blen;
         uint32_t seglen, info;
         memcpy(&seglen, p, 4), memcpy(&info, p + 4, 4);
         p += 8;
@@ -2532,8 +2648,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             [e setRenderPipelineState:cursor_pipe];
             [e setVertexBytes:r length:sizeof r atIndex:0];
             [e setFragmentTexture:ctex atIndex:0];
-            NSNumber *sharpSetting = [[NSUserDefaults standardUserDefaults] objectForKey:@"henge.cursor.sharp"];
-            [e setFragmentSamplerState:sharpSetting && !sharpSetting.boolValue ? screen_sampler : cursor_sampler atIndex:0];
+            [e setFragmentSamplerState:cursor_sharp() ? cursor_sampler : screen_sampler atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
         [e endEncoding];
@@ -2725,6 +2840,12 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         /* GPU completions may have enqueued a final readback on the worker. */
         dispatch_sync(r->worker, ^{
             r->lite = NULL;
+            memset(r->obj_cache, 0, sizeof(r->obj_cache));
+            r->last_task_id = 0;
+            r->last_task_dict = nil;
+            free(r->cmd_scratch);
+            r->cmd_scratch = NULL;
+            r->cmd_scratch_cap = 0;
             r->tasks = nil;
             r->surfaces = nil;
             r->mapped_textures = nil;
@@ -2771,7 +2892,16 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                     } else [r complain:[NSString stringWithFormat:@"command 0x37 of %u bytes: %u resources, %u buffers do not fit", n, nres, nbuf]];
                 } else if ((op == 0x25 || op == 0x28) && n >= 8) { /* {task, ref} or {task, tag, size, ref} */
                     uint32_t ref = op == 0x25 ? args[1] : (n >= 16 ? args[3] : 0);
-                    [r->tasks[@(args[0])] removeObjectForKey:@(ref)];
+                    uint32_t slot = ((args[0] * 2654435761u) ^ ref) & (OBJ_CACHE_SIZE - 1);
+                    HvObjCacheEntry *ce = &r->obj_cache[slot];
+                    if (ce->obj && ce->task == args[0] && ce->ref == ref) {
+                        ce->obj = NULL;
+                        ce->task = 0;
+                        ce->ref = 0;
+                    }
+                    NSMutableDictionary<NSNumber *, HvObject *> *td =
+                        (r->last_task_dict && r->last_task_id == args[0]) ? r->last_task_dict : r->tasks[@(args[0])];
+                    [td removeObjectForKey:@(ref)];
                 } else if (op == 0x35 || op == 0x3e) {
                     [r synchronize:args length:n];
                 } else if (op == 0x34) {
@@ -2780,7 +2910,19 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                     /* "May be thrown away": Apple's host only marks it purgeable, and the bytes stay
                        until the system needs the memory. Here they just stay. */
                 } else if (op == 0x20 && n >= 4) {
-                    [r->tasks removeObjectForKey:@(args[0] >> 1)];
+                    uint32_t dead_task = args[0] >> 1;
+                    for (uint32_t i = 0; i < OBJ_CACHE_SIZE; i++) {
+                        if (r->obj_cache[i].obj && r->obj_cache[i].task == dead_task) {
+                            r->obj_cache[i].obj = NULL;
+                            r->obj_cache[i].task = 0;
+                            r->obj_cache[i].ref = 0;
+                        }
+                    }
+                    if (r->last_task_id == dead_task) {
+                        r->last_task_id = 0;
+                        r->last_task_dict = nil;
+                    }
+                    [r->tasks removeObjectForKey:@(dead_task)];
                 } else {
                     hv_pvg_lite_command(lite, cmd, len);
                     if (op == 8 && n >= 16) {
@@ -2802,7 +2944,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                 [r complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
             }
             if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
-            free(cmd);
+            hv_pvg_cmd_free(cmd);
         }
     });
 }

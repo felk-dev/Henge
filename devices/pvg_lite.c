@@ -51,6 +51,8 @@ int hv_pvg_trace_on(void) {
     return on;
 }
 
+#include <os/lock.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +60,49 @@ int hv_pvg_trace_on(void) {
 #include "../core/machine.h"
 
 #define MAX_CHANNELS 16
+#define PVG_CMD_SLAB_COUNT 64
+#define PVG_CMD_SLAB_SIZE  4096
+
+static struct {
+    os_unfair_lock lock;
+    uint32_t *free_list[PVG_CMD_SLAB_COUNT];
+    uint32_t top;
+    int initialized;
+    _Alignas(64) uint8_t storage[PVG_CMD_SLAB_COUNT][PVG_CMD_SLAB_SIZE];
+} cmd_pool = { .lock = OS_UNFAIR_LOCK_INIT };
+
+uint32_t *hv_pvg_cmd_alloc(uint32_t size) {
+    if (size <= PVG_CMD_SLAB_SIZE) {
+        os_unfair_lock_lock(&cmd_pool.lock);
+        if (!cmd_pool.initialized) {
+            for (uint32_t i = 0; i < PVG_CMD_SLAB_COUNT; i++)
+                cmd_pool.free_list[i] = (uint32_t *)(void *)cmd_pool.storage[PVG_CMD_SLAB_COUNT - 1 - i];
+            cmd_pool.top = PVG_CMD_SLAB_COUNT;
+            cmd_pool.initialized = 1;
+        }
+        if (cmd_pool.top > 0) {
+            uint32_t *ptr = cmd_pool.free_list[--cmd_pool.top];
+            os_unfair_lock_unlock(&cmd_pool.lock);
+            return ptr;
+        }
+        os_unfair_lock_unlock(&cmd_pool.lock);
+    }
+    return malloc(size ? size : 4);
+}
+
+void hv_pvg_cmd_free(void *ptr) {
+    if (!ptr) return;
+    uintptr_t addr = (uintptr_t)ptr;
+    uintptr_t lo = (uintptr_t)cmd_pool.storage;
+    if (addr >= lo && addr < lo + sizeof(cmd_pool.storage) && (addr - lo) % PVG_CMD_SLAB_SIZE == 0) {
+        os_unfair_lock_lock(&cmd_pool.lock);
+        if (cmd_pool.top < PVG_CMD_SLAB_COUNT)
+            cmd_pool.free_list[cmd_pool.top++] = (uint32_t *)ptr;
+        os_unfair_lock_unlock(&cmd_pool.lock);
+        return;
+    }
+    free(ptr);
+}
 
 struct HvPvgLite {
     HvMachine *m;
@@ -660,9 +705,11 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
         channel_command(p, table, size, rd, hdr);
         p->submitted[ch] = hdr[2];
         if (p->metal) {
-            uint32_t *copy = malloc(hdr[1]);
-            ring_read(p, table, size, rd, copy, hdr[1]);
-            hv_pvg_metal_submit(p->metal, p, ch, copy, hdr[1]);
+            uint32_t *copy = hv_pvg_cmd_alloc(hdr[1]);
+            if (copy) {
+                ring_read(p, table, size, rd, copy, hdr[1]);
+                hv_pvg_metal_submit(p->metal, p, ch, copy, hdr[1]);
+            }
         } else {
             last = hdr[2], any = 1;
         }
