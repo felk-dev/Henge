@@ -5,6 +5,9 @@
 
 #include "exception.h"
 #include "machine.h"
+#include "translate.h"
+
+_Static_assert(HV_OP_EXCEPTION == 5 && HV_OP_ERET == 6, "host/enter.S op codes");
 
 /* VMSAv8-64 stage 1 translation for the EL1&0 regime, 4 KB, 16 KB and 64 KB
    granules, 48-bit VA and PA. There is no stage 2: HengeVM is the hypervisor. */
@@ -15,6 +18,46 @@
 static int granule_bits(uint32_t tg, int ttbr1) {
     if (ttbr1) return tg == 1 ? 14 : tg == 3 ? 16 : 12; /* TG1: 01 16K, 10 4K, 11 64K */
     return tg == 2 ? 14 : tg == 1 ? 16 : 12;            /* TG0: 00 4K, 01 64K, 10 16K */
+}
+
+/* ---- the page walk cache (PWC): per CPU, the level 3 table a 32 MB region of 16 KB pages walked to ----
+   An entry is valid while its generation (the half's in the high word, its slot's in the low) is the current one.
+   Any TLBI that may change a table entry above level 3 moves one of them (here or from another CPU), as does a
+   change of TCR, SCTLR, MAIR or TTBR1 (hv_tlb_flush). Entries are keyed by the whole TTBR base, so a process
+   switch keeps every process's. Atomic and scalar only: walks run with the guest's SIMD registers live. */
+static inline void pwc_bump_half(HvPerCpu *p, int hi) {
+    if (!p) return;
+    uint32_t g = __atomic_add_fetch(&p->pwc_gen[hi], 1, __ATOMIC_SEQ_CST);
+    if (!g) __atomic_add_fetch(&p->pwc_gen[hi], 1, __ATOMIC_SEQ_CST);
+}
+
+static inline void pwc_drop_va(HvPerCpu *p, uint64_t va) {
+    if (!p) return;
+    uint32_t slot = (uint32_t)(va >> 25) & (HV_PWC_SIZE - 1);
+    uint32_t g = __atomic_add_fetch(&p->pwc_slot_gen[slot], 1, __ATOMIC_SEQ_CST);
+    if (!g) {
+        pwc_bump_half(p, 0);
+        pwc_bump_half(p, 1);
+    }
+}
+
+static inline void pwc_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int kernel) {
+    if (!p || !npages) return;
+    uint64_t lo = va & 0x00ffffffffffffffull;
+    uint64_t span = npages << HV_TLB_PAGE_BITS;
+    uint64_t c0 = lo >> 25;
+    uint64_t c1 = (lo + span - 1) >> 25;
+    if (npages <= (1ull << 30) && c1 >= c0 && c1 - c0 < 4) {
+        for (uint64_t c = c0; c <= c1; c++) {
+            uint32_t g = __atomic_add_fetch(&p->pwc_slot_gen[c & (HV_PWC_SIZE - 1)], 1, __ATOMIC_SEQ_CST);
+            if (!g) {
+                pwc_bump_half(p, 0);
+                pwc_bump_half(p, 1);
+            }
+        }
+    } else {
+        pwc_bump_half(p, kernel);
+    }
 }
 
 /* This file is built with -mgeneral-regs-only, and the walk and the TLB fill
@@ -71,6 +114,10 @@ static void tcr_decode(HvCpu *cpu) {
     }
     cpu->tcr_cached = tcr;
     cpu->tcr_valid = 1;
+    if (cpu->pc_state) { /* new geometry: no cached walk holds */
+        pwc_bump_half(cpu->pc_state, 0);
+        pwc_bump_half(cpu->pc_state, 1);
+    }
 }
 
 /* A descriptor: RAM, 8 bytes, aligned. Device memory as a page table is not supported. */
@@ -109,6 +156,38 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
     uint64_t base = (hi ? cpu->ttbr1_el1 : cpu->ttbr0_el1) & OA_MASK & ~1ull;
     int ap_table = 0, pxn_table = 0, uxn_table = 0;
 
+    /* 16 KB granule: the level 3 table of this 32 MB region, if a walk found it since the last TLBI that could move it. */
+    HvPerCpu *pcs = cpu->pc_state;
+    int use_pwc = g == 14 && level < 3 && pcs != NULL;
+    uint32_t pwc_slot = 0;
+    uint64_t pwc_tag = 0, pwc_ttbr = base, pwc_gen = 0;
+    if (use_pwc) {
+        uint32_t g_half = __atomic_load_n(&pcs->pwc_gen[hi], __ATOMIC_ACQUIRE);
+        if (!g_half) {
+            use_pwc = 0;
+        } else {
+            pwc_slot = (uint32_t)(va >> 25) & (HV_PWC_SIZE - 1);
+            pwc_tag = ((va >> 25) & 0x7fffffffull) | ((uint64_t)(hi & 1) << 32) | ((uint64_t)(hpd & 1) << 33) | ((uint64_t)(level & 3) << 34);
+            uint32_t g_slot = __atomic_load_n(&pcs->pwc_slot_gen[pwc_slot], __ATOMIC_ACQUIRE);
+            pwc_gen = (uint64_t)g_half << 32 | g_slot;
+            if (__builtin_expect(g_half < cpu->pwc_seen_gen[hi], 0)) /* the generation wrapped: old entries could match again */
+                for (uint32_t i = 0; i < HV_PWC_SIZE; i++) cpu->pwc[i].gen = 0;
+            cpu->pwc_seen_gen[hi] = g_half;
+            const HvPwcEntry *pe = &cpu->pwc[pwc_slot];
+            if (pe->gen == pwc_gen && pe->tag == pwc_tag && pe->ttbr == pwc_ttbr) {
+                uint64_t b = pe->base;
+                base = b & ~0x3fffull;
+                ap_table = (int)(b & 3);
+                pxn_table = (int)((b >> 2) & 1);
+                uxn_table = (int)((b >> 3) & 1);
+                level = 3;
+                shift = 14;
+                idx_mask = th->stride_mask;
+                use_pwc = 0; /* nothing to fill */
+            }
+        }
+    }
+
     for (;; level++, shift -= stride, idx_mask = th->stride_mask) {
         uint64_t idx = (va >> shift) & idx_mask;
         uint64_t desc;
@@ -127,6 +206,13 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
                 pxn_table |= (desc >> 59) & 1;
                 uxn_table |= (desc >> 60) & 1;
                 ap_table |= (desc >> 61) & 3;
+            }
+            if (level == 2 && use_pwc) {
+                HvPwcEntry *pe = &cpu->pwc[pwc_slot];
+                pe->gen = pwc_gen;
+                pe->tag = pwc_tag;
+                pe->ttbr = pwc_ttbr;
+                pe->base = base | (uint64_t)(ap_table & 3) | ((uint64_t)(pxn_table & 1) << 2) | ((uint64_t)(uxn_table & 1) << 3);
             }
             continue;
         }
@@ -176,6 +262,8 @@ int hv_tlb_tmajor;
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     if (cpu->m) cpu->m->stats.reset_why[0]++;
+    pwc_bump_half(cpu->pc_state, 0);
+    pwc_bump_half(cpu->pc_state, 1);
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
     /* Only the entries filled since the last flush can be valid (both logs, unless one ran over). */
@@ -343,6 +431,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
    the kernel's TTBR1 entries stay. */
 void hv_tlb_flush_user(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
+    pwc_bump_half(cpu->pc_state, 0);
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     if (n <= HV_USER_FILLS) {
@@ -364,6 +453,7 @@ void hv_tlb_flush_user(HvCpu *cpu) {
 /* A TLBI for a big user range: only the user entries filled since the last
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
+    pwc_bump_half(cpu->pc_state, 0);
     uint32_t n = cpu->nuser_fills;
     if (n > HV_USER_FILLS) {
         hv_tlb_flush_user(cpu);
@@ -397,6 +487,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         return;
     }
     uint64_t lo = first & 0x00ffffffffffffffull, hi = (va + len) & 0x00ffffffffffffffull; /* tagged addresses: by the low 56 bits */
+    pwc_bump_half(cpu->pc_state, 1);
     uint32_t nk = cpu->nkernel_fills;
     if (nk <= HV_KERNEL_FILLS) {
         for (uint32_t k = 0; k < nk; k++) {
@@ -545,6 +636,7 @@ static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid
 void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     /* Tagged addresses may sit in any slot's tag byte, so check by the low 56 bits. */
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+    pwc_drop_va(cpu->pc_state, va);
     hv_ijc_drop_va(cpu, va, asid);
     if (!((va >> 55) & 1)) hv_tlb_stash_drop(cpu, asid);
     for (int el = 0; el < 3; el++) {
@@ -557,7 +649,13 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
    not every entry of the address space (macOS 27 sends tens of thousands a second, and each made a
    process refill its whole TLB the next time it ran). */
 void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
+    hv_tlb_flush_va_page_ll(cpu, va, asid, 0);
+}
+
+/* last_level: VALE1 and VAALE1, which promise only the leaf entry changed, so the page walk cache stays. */
+void hv_tlb_flush_va_page_ll(HvCpu *cpu, uint64_t va, int asid, int last_level) {
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+    if (!last_level) pwc_drop_va(cpu->pc_state, va);
     hv_ijc_drop_va(cpu, va, asid);
     if (!((va >> 55) & 1) && cpu->pc_state) stash_drop_va(cpu->pc_state, va, asid);
     for (int el = 0; el < 3; el++) {
@@ -567,7 +665,12 @@ void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
 }
 
 void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t first, uint64_t npages, int asid) {
+    hv_tlb_flush_va_range_ll(cpu, first, npages, asid, 0);
+}
+
+void hv_tlb_flush_va_range_ll(HvCpu *cpu, uint64_t first, uint64_t npages, int asid, int last_level) {
     if (!npages) return;
+    if (!last_level) pwc_drop_range(cpu->pc_state, first, npages, (int)((first >> 55) & 1));
     if (!((first >> 55) & 1) && cpu->pc_state) stash_drop_range(cpu->pc_state, first, npages, asid);
     for (uint64_t k = 0; k < npages; k++) {
         uint64_t p = first + (k << HV_TLB_PAGE_BITS);
@@ -675,8 +778,12 @@ static int kva_shift = 30;
 static uint64_t kva_fills[KVA_GBS], kva_pages_n[KVA_GBS], kva_below, kva_above;
 static uint8_t *kva_seen; /* one bit per page */
 static int kva_on;
+static int commpage_tb_type;  /* how the host counter is read (see translate_counter) */
+static int fast_resume_off;   /* HV_NO_FAST_RESUME: every SVC and ERET goes through the full helper */
 
 void hv_mmu_init_env(void) {
+    commpage_tb_type = *(volatile uint8_t *)(uintptr_t)0xfffffc090ull;
+    fast_resume_off = getenv("HV_NO_FAST_RESUME") != NULL;
     kva_on = getenv("HV_KVA_HIST") != NULL;
     if (getenv("HV_KVA_BASE")) KVA_BASE = strtoull(getenv("HV_KVA_BASE"), NULL, 16);
     if (getenv("HV_KVA_SHIFT")) kva_shift = atoi(getenv("HV_KVA_SHIFT"));
@@ -816,7 +923,12 @@ static int walks_elsewhere(HvCpu *target, uint32_t s1, uint32_t s2, uint64_t va,
 }
 
 int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
+    return hv_tlbi_drop_remote_va_ll(target, va, asid, 0);
+}
+
+int hv_tlbi_drop_remote_va_ll(HvCpu *target, uint64_t va, int asid, int last_level) {
     HvPerCpu *p = target->pc_state;
+    if (!last_level) pwc_drop_va(p, va); /* first: a walk that reads the generation after this sees the new tables */
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     /* mid-walk: it may be about to fill from the old table, unless the walk is of another page (and not a switch's) */
     if ((s1 & 1) && !walks_elsewhere(target, s1, s1, va, 1)) { if (target->m->stats_interval) target->m->stats.race_kind[0]++; return 0; }
@@ -853,7 +965,12 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
    stashes instead of one per page, then each page's TLB slots and cached branch targets, all inside one
    walk_seq/ijc_seq window. Same answers: 1 done, 0 raced (try again), -1 only the target can do it. */
 int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid) {
+    return hv_tlbi_drop_remote_range_ll(target, va, npages, asid, 0);
+}
+
+int hv_tlbi_drop_remote_range_ll(HvCpu *target, uint64_t va, uint64_t npages, int asid, int last_level) {
     HvPerCpu *p = target->pc_state;
+    if (!last_level) pwc_drop_range(p, va, npages, (int)((va >> 55) & 1));
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     if ((s1 & 1) && !walks_elsewhere(target, s1, s1, va, npages)) { if (target->m->stats_interval) target->m->stats.race_kind[0]++; return 0; }
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
@@ -1156,6 +1273,140 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     return b->code;
 }
 
+/* ---- SVC and ERET without saving the guest's SIMD registers (hv_helper_thunk) ---- */
+
+/* The host counter (mach_absolute_time), read as translate_counter does: 0 if this host's kind is not known. */
+static int host_counter_fast(uint64_t *out) {
+    uint64_t v;
+    switch (commpage_tb_type) {
+    case 1: __asm__ volatile("isb\n\tmrs %0, S3_3_C14_C0_2" : "=r"(v) :: "memory"); break;
+    case 2: __asm__ volatile("mrs %0, S3_3_C14_C0_6" : "=r"(v) :: "memory"); break;
+    case 3: __asm__ volatile("mrs %0, S3_4_C15_C10_6" : "=r"(v) :: "memory"); break;
+    default: return 0;
+    }
+    *out = v + *(volatile uint64_t *)(uintptr_t)0xfffffc088ull;
+    return 1;
+}
+
+/* block_flags (dispatch.c) for a state not yet in the HvCpu. */
+static uint32_t mmu_block_flags(uint32_t el, uint32_t spsel, uint64_t extra, uint64_t cpacr) {
+    uint32_t flags = el ? HV_BLOCK_EL1 : 0;
+    if (el && spsel) flags |= HV_BLOCK_SPX;
+    if (el && (extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
+    uint32_t fpen = (cpacr >> 20) & 3;
+    if (fpen == 0 || fpen == 2 || (fpen == 1 && el == 0)) flags |= HV_BLOCK_FPOFF;
+    return flags;
+}
+
+#define FAST_EXTRA_MASK ((1ull << 22) | (1ull << 23) | (1ull << 12) | (1ull << 24) | (1ull << 25))
+
+/* The block for (va, flags) in this CPU's indirect-branch cache, or made already (hv_ijc_resolve) when resolving it
+   cannot fill the wrong TLB table: its walk fills the table of the CPU's current PAN, not the new state's. */
+static void *fast_target(HvCpu *cpu, HvPerCpu *p, uint64_t va, uint32_t flags, int may_resolve) {
+    int kernel = flags & HV_BLOCK_EL1;
+    uint64_t tag = va ^ cpu->ijc_salt[kernel];
+    const uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+    void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
+    if (!code && may_resolve) code = ijc_resolve(cpu, va, flags);
+    return code;
+}
+
+/* An SVC or ERET from translated code, done here with only the caller-saved general registers, SP and NZCV saved:
+   the target block's code if the CPU can go straight there (nothing for the dispatcher to do first, the block made),
+   with every change made; else NULL and nothing changed, for the full helper to do it. As hv_exception_insn and
+   hv_take_exception (SVC) or hv_eret, then fast_resume (dispatch.c). */
+void *hv_fast_exc(HvCpu *cpu, const HvHelperInfo *info) {
+    HvMachine *m = cpu->m;
+    HvPerCpu *p = cpu->pc_state;
+    if (fast_resume_off || !m || !p || !m->chain || m->trace || m->log >= 2 || cpu->halted || cpu->off) return NULL;
+    if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED))
+        return NULL;
+    uint64_t due = __atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED);
+    if (due) {
+        uint64_t now;
+        if (!host_counter_fast(&now) || now >= due) return NULL;
+    }
+    uint32_t op = info->op & 0xff, insn = info->insn;
+    if (op == HV_OP_EXCEPTION) {
+        if (((insn >> 21) & 7) != 0 || (insn & 3) != 1) return NULL; /* SVC only */
+        uint64_t new_pc = (cpu->vbar_el1 & ~0x7ffull) + (cpu->el == 0 ? 0x400 : cpu->spsel ? 0x200 : 0x000);
+        if (new_pc == m->stop_pc || new_pc == m->stop_pc2 || !((new_pc >> 55) & 1) || (new_pc & 3)) return NULL;
+        uint64_t extra = cpu->pstate_extra;
+        if (!((cpu->sctlr_el1 >> 23) & 1)) extra |= HV_PSTATE_PAN; /* SCTLR_EL1.SPAN == 0 */
+        extra &= ~(1ull << 12);
+        if ((cpu->sctlr_el1 >> 44) & 1) extra |= 1ull << 12;      /* SSBS from DSSBS */
+        uint32_t flags = mmu_block_flags(1, 1, extra, cpu->cpacr_el1);
+        void *code = fast_target(cpu, p, new_pc, flags, ((extra ^ cpu->pstate_extra) & HV_PSTATE_PAN) == 0);
+        if (!code) return NULL;
+        /* Committed: as hv_take_exception. */
+        uint64_t spsr = (cpu->nzcv & 0xf0000000) | (cpu->daif & HV_PSTATE_DAIF) | (cpu->pstate_extra & FAST_EXTRA_MASK) |
+                        (uint64_t)cpu->el << 2 | (cpu->el ? cpu->spsel : 0);
+        uint64_t ret = info->pc + 4;
+        m->stats.exceptions++;
+        {
+            HvStats *st = &m->stats;
+            uint32_t k = st->nelchg++ & 15;
+            st->elchg[k].from = ret, st->elchg[k].spsr = spsr, st->elchg[k].kind = 0, st->elchg[k].el = cpu->el;
+            st->elchg[k].to = HV_EC_SVC64 << 26 | 1u << 25 | ((insn >> 5) & 0xffff);
+        }
+        cpu->spsr_el1 = spsr;
+        cpu->elr_el1 = ret;
+        cpu->esr_el1 = HV_EC_SVC64 << 26 | 1u << 25 | ((insn >> 5) & 0xffff);
+        if (cpu->el == 0 || cpu->spsel == 0) cpu->sp_el0 = cpu->sp;
+        else cpu->sp_el1 = cpu->sp;
+        cpu->el = 1;
+        cpu->spsel = 1;
+        cpu->sp = cpu->sp_el1;
+        cpu->daif = HV_PSTATE_DAIF;
+        cpu->pstate_extra = extra;
+        cpu->excl_addr = ~0ull;
+        cpu->pc = new_pc;
+        cpu->exit_reason = HV_EXIT_BRANCH;
+        if (m->stats_interval) m->stats.helper[HV_OP_EXCEPTION]++, m->stats.fast_resumes++;
+        return code;
+    }
+    if (op == HV_OP_ERET) {
+        if (cpu->el == 0) return NULL;
+        uint64_t new_pc = cpu->elr_el1, spsr = cpu->spsr_el1;
+        uint32_t mode = spsr & 0x1f;
+        uint32_t el = (mode >> 2) & 3;
+        if ((mode & 0x10) || el > 1) el = 1; /* as hv_pstate_set */
+        uint32_t spsel = el ? (mode & 1) : 0;
+        uint64_t daif = spsr & HV_PSTATE_DAIF, extra = spsr & FAST_EXTRA_MASK;
+        if (new_pc == m->stop_pc || new_pc == m->stop_pc2) return NULL;
+        if ((__atomic_load_n(&p->irq_line, __ATOMIC_RELAXED) && !(daif & HV_PSTATE_I)) ||
+            (__atomic_load_n(&p->fiq_line, __ATOMIC_RELAXED) && !(daif & HV_PSTATE_F)))
+            return NULL;
+        uint32_t flags = mmu_block_flags(el, spsel, extra, cpu->cpacr_el1);
+        int kernel = flags & HV_BLOCK_EL1;
+        if ((int)((new_pc >> 55) & 1) != kernel || (new_pc & 3)) return NULL;
+        void *code = fast_target(cpu, p, new_pc, flags, !kernel || ((extra ^ cpu->pstate_extra) & HV_PSTATE_PAN) == 0);
+        if (!code) return NULL;
+        /* Committed: as hv_eret. */
+        {
+            HvStats *st = &m->stats;
+            uint32_t k = st->nelchg++ & 15;
+            st->elchg[k].from = info->pc, st->elchg[k].to = new_pc, st->elchg[k].spsr = spsr;
+            st->elchg[k].kind = 9, st->elchg[k].el = cpu->el;
+        }
+        cpu->pc = new_pc;
+        cpu->nzcv = spsr & 0xf0000000;
+        cpu->daif = daif;
+        cpu->pstate_extra = extra;
+        if (cpu->el == 0 || cpu->spsel == 0) cpu->sp_el0 = cpu->sp;
+        else cpu->sp_el1 = cpu->sp;
+        cpu->el = el;
+        cpu->spsel = spsel;
+        cpu->sp = spsel ? cpu->sp_el1 : cpu->sp_el0;
+        cpu->excl_addr = ~0ull;
+        cpu->exit_reason = HV_EXIT_BRANCH;
+        if (m->stats_interval) m->stats.helper[HV_OP_ERET]++, m->stats.fast_resumes++;
+        return code;
+    }
+    return NULL;
+}
+
 /* ---- user TLB entries kept across process switches (HvTlbStash) ---- */
 
 /* Forget the stashed entries of address space asid (-1: all). Other CPUs call
@@ -1163,6 +1414,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
    walk_seq: saves and restores run inside walk_begin/walk_end, so a TLBI that
    races one of them falls back to waiting for the target. */
 static void stash_drop(HvPerCpu *p, int asid) {
+    pwc_bump_half(p, 0); /* TLBI ASIDE1 and kin: that address space's tables may have gone */
     for (int i = 0; i < HV_STASHES; i++) {
         uint64_t t = __atomic_load_n(&p->stash[i].ttbr0, __ATOMIC_SEQ_CST);
         if (t && (asid < 0 || (int)(t >> 48) == asid)) __atomic_add_fetch(&p->stash[i].gen, 1, __ATOMIC_SEQ_CST);

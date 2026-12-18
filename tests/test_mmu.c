@@ -474,6 +474,54 @@ int main(void) {
         hv_knob[HV_K_WALKLOG] = 1;
     }
 
+    /* L2 page walk cache (PWC): caches L3 table for 32 MB 16K regions; VALE1 preserves it,
+       while non-last-level VAE1, remote VA drop, and ASIDE1 invalidate it immediately. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        pt_next = 0;
+        uint64_t r_pwc = alloc_table();
+        uint64_t l3_a = alloc_table(), l3_b = alloc_table(), l3_c = alloc_table(), l3_d = alloc_table();
+        uint64_t *l2_ptr = map(r_pwc, 14, 48, 0x100000000ull, 2, l3_a | 3, 0);
+        host(l3_a)[(0x100004000ull >> 14) & 0x7ff] = 0x40004000ull | PAGE | AF | AP(0);
+        host(l3_a)[(0x100008000ull >> 14) & 0x7ff] = 0x40008000ull | PAGE | AF | AP(0);
+        host(l3_b)[(0x100004000ull >> 14) & 0x7ff] = 0x40020000ull | PAGE | AF | AP(0);
+        host(l3_c)[(0x100004000ull >> 14) & 0x7ff] = 0x40030000ull | PAGE | AF | AP(0);
+        host(l3_d)[(0x100004000ull >> 14) & 0x7ff] = 0x40040000ull | PAGE | AF | AP(0);
+
+        cpu.ttbr0_el1 = r_pwc | (3ull << 48);
+        cpu.mair_el1 = 0x00ff;
+        cpu.tcr_el1 = 16 | (2u << 14) | (1u << 23) | (5ull << 32); /* T0SZ=16, TG0=16K, EPD1=1 */
+        cpu.sctlr_el1 |= 1;
+        hv_tlb_flush(&cpu);
+
+        expect("pwc populate", &cpu, 0x100004000ull, HV_ACC_READ, 1, 0x40004000ull, 0);
+        expect("pwc hit same 32MB", &cpu, 0x100008000ull, HV_ACC_READ, 1, 0x40008000ull, 0);
+        checks++;
+        if (!cpu.pwc[(0x100004000ull >> 25) & (HV_PWC_SIZE - 1)].gen) {
+            printf("  FAIL pwc entry was not populated\n");
+            failures++;
+        }
+
+        /* Swap L2 table pointer; VALE1 (last-level) keeps PWC, VAE1 invalidates it. */
+        *l2_ptr = l3_b | 3;
+        cpu.el = 1;
+        cpu.x[1] = (3ull << 48) | ((0x100004000ull >> 12) & 0xfffffffffffull);
+        hv_sysreg_sys(&cpu, 0xd50887a1u, 0); /* tlbi vale1, x1 */
+        expect("pwc preserved across TLBI VALE1", &cpu, 0x100004000ull, HV_ACC_READ, 1, 0x40004000ull, 0);
+
+        hv_sysreg_sys(&cpu, 0xd5088721u, 0); /* tlbi vae1, x1 */
+        expect("pwc invalidated by TLBI VAE1", &cpu, 0x100004000ull, HV_ACC_READ, 1, 0x40020000ull, 0);
+
+        *l2_ptr = l3_c | 3;
+        hv_tlbi_drop_remote_va(&cpu, 0x100004000ull, -1);
+        expect("pwc invalidated by remote VA drop", &cpu, 0x100004000ull, HV_ACC_READ, 1, 0x40030000ull, 0);
+
+        *l2_ptr = l3_d | 3;
+        cpu.x[1] = 3ull << 48;
+        hv_sysreg_sys(&cpu, 0xd5088741u, 0); /* tlbi aside1, x1 */
+        expect("pwc invalidated by TLBI ASIDE1", &cpu, 0x100004000ull, HV_ACC_READ, 1, 0x40040000ull, 0);
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

@@ -4,6 +4,7 @@
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -378,9 +379,31 @@ void hv_vm_destroy(void) {
 
 static void *kicker_thread(void *unused) {
     (void)unused;
+    uint64_t last_cpu0_poll = mach_absolute_time();
     while (!atomic_load(&kicker_stopped)) {
         usleep(1000);
-        hv_machine_kick_all(&m);
+        if (m.big_lock_on) {
+            hv_machine_kick_all(&m);
+            continue;
+        }
+        uint64_t now = mach_absolute_time();
+        int poll_cpu0 = (now - last_cpu0_poll) >= 24000 * 4; /* 4 ms at 24 MHz */
+        if (poll_cpu0) last_cpu0_poll = now;
+        int kicked_any = 0;
+        for (int i = 0; i < ncpus; i++) {
+            HvCpu *c = m.cpus[i];
+            if (!c || !c->pc_state) continue;
+            if (!__atomic_load_n(&c->pc_state->active, __ATOMIC_RELAXED)) continue;
+            uint64_t due = __atomic_load_n(&c->timer_due, __ATOMIC_RELAXED);
+            if ((i == 0 && poll_cpu0) || (due && now >= due)) {
+                __atomic_store_n(&c->exit_req, 1, __ATOMIC_SEQ_CST);
+                kicked_any = 1;
+            }
+        }
+        if (kicked_any) {
+            __asm__ volatile("sev" ::: "memory");
+            if (m.stats_interval) m.stats.kick_src[2]++;
+        }
     }
     return NULL;
 }

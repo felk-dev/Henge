@@ -251,8 +251,8 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     }
     /* Timer outputs follow their registers at once, as in hardware: a masked
        timer must drop its line before the handler's EOI. */
-    if (m->timer_tick) cpu->timer_due = m->timer_tick(m, cpu);
-    else if (m->tick) cpu->timer_due = m->tick(m, cpu);
+    if (m->timer_tick) __atomic_store_n(&cpu->timer_due, m->timer_tick(m, cpu), __ATOMIC_RELAXED);
+    else if (m->tick) __atomic_store_n(&cpu->timer_due, m->tick(m, cpu), __ATOMIC_RELAXED);
     return 0;
 other:
     /* PAuth key registers (CRn 2, CRm 1..3): kept, never used, since signing is a no-op. */
@@ -355,6 +355,7 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         int shift = tg == 1 ? 12 : tg == 2 ? 14 : tg == 3 ? 16 : 0;
         uint64_t pages = (((xt >> 39) & 31) + 1) << (5 * ((xt >> 44) & 3) + 1);
         int all_asids = op2 == 3 || op2 == 7;
+        int last_level = op2 == 5 || op2 == 7; /* RVALE1 / RVAALE1: leaf PTEs only */
         /* BaseADDR is VA[36+shift:shift], sign-extended so TTBR1 ranges come out as kernel VAs. */
         uint64_t va = shift ? (uint64_t)((int64_t)((xt & 0x1fffffffffull) << (64 - 37)) >> (64 - 37 - shift)) : 0;
         uint64_t len = shift ? pages << shift : 0;
@@ -372,14 +373,15 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
             uint64_t first = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             uint64_t last = (va + len - 1) & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             uint64_t npages = ((last - first) >> HV_TLB_PAGE_BITS) + 1;
-            hv_tlb_flush_va_range(cpu, first, npages, all_asids ? -1 : (int)(xt >> 48));
+            hv_tlb_flush_va_range_ll(cpu, first, npages, all_asids ? -1 : (int)(xt >> 48), last_level);
         }
         return;
     }
     if (by_va) {
         uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
-        hv_tlb_flush_va_page(cpu, va, all_asids ? -1 : (int)(xt >> 48));
+        int last_level = op2 == 5 || op2 == 7; /* VALE1, VAALE1 */
+        hv_tlb_flush_va_page_ll(cpu, va, all_asids ? -1 : (int)(xt >> 48), last_level);
     } else if (by_asid) {
         int asid = (int)(xt >> 48);
         int cur = ((cpu->tcr_el1 >> 22) & 1) ? -1 : (int)(cpu->ttbr0_el1 >> 48);
@@ -513,6 +515,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 npages = 1;
             }
             uint64_t seq[HV_MAX_CPUS] = {0};
+            int last_level = op2 == 5 || op2 == 7;
             for (int i = 0; i < m->ncpus; i++) {
                 HvCpu *c = m->cpus[i];
                 if (!c || c == cpu) continue;
@@ -522,7 +525,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 int done = npages > 0, why = !npages ? (by_range ? 1 : 2) : 0;
                 if (done && npages > 1 && hv_knob[HV_K_RANGEDROP] > 0) {
                     int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range(c, va, npages, asid)) == 0; t++)
+                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range_ll(c, va, npages, asid, last_level)) == 0; t++)
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
                     done = r == 1;
                     if (r < 0) why = 3;
@@ -530,7 +533,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 else for (uint64_t p = 0; done && p < npages; p++) {
                     uint64_t pva = va + (p << HV_TLB_PAGE_BITS);
                     int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid)) == 0; t++)
+                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va_ll(c, pva, asid, last_level)) == 0; t++)
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
                     done = r == 1;
                     if (r < 0) why = 3;

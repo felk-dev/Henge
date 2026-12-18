@@ -189,6 +189,7 @@ typedef struct __attribute__((aligned(128))) HvPerCpu {
     pthread_mutex_t wake_mu __attribute__((aligned(128)));
     pthread_cond_t wake_cv;
     int wake_pending;
+    int wake_sleeping;
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the
        work at its next dispatcher entry and publishes ack_seq. */
@@ -211,6 +212,8 @@ typedef struct __attribute__((aligned(128))) HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES] __attribute__((aligned(128)));
     uint64_t stash_clock;
+    uint32_t pwc_gen[2];
+    uint32_t pwc_slot_gen[HV_PWC_SIZE];
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };

@@ -33,6 +33,8 @@
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
 #define IJC_BITS 18
+#define OP_EXCEPTION 5
+#define OP_ERET 6
 
     .text
     .p2align 2
@@ -47,7 +49,8 @@
     .globl _hv_fp_leave
 
 // Not x6, x7, x15: guest x6, x7 and x15 live in the HvCpu, the host registers are scratch.
-.macro SAVE_X2_X29
+.macro SAVE_CALLER_GPRS
+    stp x0, x1, [x28, #0]
     stp x2, x3, [x28, #16]
     stp x4, x5, [x28, #32]
     stp x8, x9, [x28, #64]
@@ -55,6 +58,20 @@
     stp x12, x13, [x28, #96]
     str x14, [x28, #112]
     stp x16, x17, [x28, #128]
+.endm
+
+.macro LOAD_CALLER_GPRS
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+.endm
+
+.macro SAVE_X19_X29
     stp x19, x20, [x28, #152]
     stp x21, x22, [x28, #168]
     stp x23, x24, [x28, #184]
@@ -63,10 +80,18 @@
     str x29, [x28, #232]
 .endm
 
-// Uses x0 as a temporary, so x0 must already be saved.
-.macro SAVE_FLAGS_FP
-    mrs x0, nzcv
-    str x0, [x28, #CPU_NZCV]
+.macro SAVE_X2_X29
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    SAVE_X19_X29
+.endm
+
+.macro SAVE_FP_ONLY
     stp q0, q1, [x28, #320]
     stp q2, q3, [x28, #352]
     stp q4, q5, [x28, #384]
@@ -83,6 +108,13 @@
     stp q26, q27, [x28, #736]
     stp q28, q29, [x28, #768]
     stp q30, q31, [x28, #800]
+.endm
+
+// Uses x0 as a temporary, so x0 must already be saved.
+.macro SAVE_FLAGS_FP
+    mrs x0, nzcv
+    str x0, [x28, #CPU_NZCV]
+    SAVE_FP_ONLY
 .endm
 
 // Uses x0 and x1 as temporaries. FPCR and FPSR are not here: reading or writing
@@ -189,6 +221,7 @@ _hv_helper_entry:
     ldr x2, [x28, #CPU_HOST_SP]
     mov sp, x2
     SAVE_FLAGS_FP
+Lhelper_call:
     mov x0, x28
     bl _hv_helper
     cbnz w0, Lrestore_host
@@ -219,21 +252,26 @@ _hv_helper_entry:
 // reloads guest x0). Everything that goes back to the block goes by RET, popping what
 // the BLR pushed on the CPU's own stack of return addresses.
 _hv_helper_thunk:
+    // Keep guest NZCV untouched across dispatch: SAVE_FLAGS_FP and Ltry_* read it.
     // A memory access whose op word names refill flags (bits 18..8): try the
     // light TLB refill (hv_tlb_refill) with x7 = the address before the helper.
     ldr w15, [x6, #12]
     ubfx w15, w15, #8, #11
-    cbz w15, 3f
+    cbnz w15, Ltry_refill
+    // SVC / ERET fast path: hv_fast_exc (-mgeneral-regs-only) keeps callee-saved GPRs and q0..q31 live.
+    ldr w15, [x6, #12]
+    sub w15, w15, #OP_EXCEPTION
+    cbz w15, Ltry_fast_exc
+    sub w15, w15, #(OP_ERET - OP_EXCEPTION)
+    cbz w15, Ltry_fast_exc
+    stp x0, x1, [x28]
+    mov x0, x6
+    b _hv_helper_entry
+
+Ltry_refill:
     str x30, [x28, #CPU_REFILL_RET]
     str x6, [x28, #0x130]         // spill[3]: free in a slow path, its registers are back
-    stp x0, x1, [x28, #0]
-    stp x2, x3, [x28, #16]
-    stp x4, x5, [x28, #32]
-    stp x8, x9, [x28, #64]
-    stp x10, x11, [x28, #80]
-    stp x12, x13, [x28, #96]
-    str x14, [x28, #112]
-    stp x16, x17, [x28, #128]
+    SAVE_CALLER_GPRS
     mov w2, w15
     mrs x15, nzcv
     str x15, [x28, #CPU_NZCV]
@@ -244,31 +282,54 @@ _hv_helper_thunk:
     mov x0, x28
     mov x1, x7
     bl _hv_tlb_refill
-    mov x7, x0
+    cbnz w0, Lrefill_fail
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
     ldr x0, [x28, #CPU_NZCV]
     msr nzcv, x0
-    ldp x0, x1, [x28, #0]
-    ldp x2, x3, [x28, #16]
-    ldp x4, x5, [x28, #32]
-    ldp x8, x9, [x28, #64]
-    ldp x10, x11, [x28, #80]
-    ldp x12, x13, [x28, #96]
-    ldr x14, [x28, #112]
-    ldp x16, x17, [x28, #128]
+    LOAD_CALLER_GPRS
     ldr x30, [x28, #CPU_REFILL_RET]
     ldr x6, [x28, #0x130]
-    cbnz x7, 3f
     // Filled: back to the start of the access, (op >> 19) words before where the helper would resume.
     ldr w15, [x6, #12]
     lsr w15, w15, #19
     sub x6, x30, x15, lsl #2
     ldr x30, [x28, #240]
     ret x6
-3:  stp x0, x1, [x28]
-    mov x0, x6
-    b _hv_helper_entry
+
+Ltry_fast_exc:
+    str x30, [x28, #CPU_REFILL_RET]
+    str x6, [x28, #0x130]
+    SAVE_CALLER_GPRS
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    mov x0, x28
+    mov x1, x6
+    bl _hv_fast_exc
+    cbz x0, Lrefill_fail
+    mov x15, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    LOAD_CALLER_GPRS
+    ldr x30, [x28, #240]
+    isb
+    ret x15
+
+Lrefill_fail:
+    // sp is already CPU_HOST_SP; caller-saved GPRs, x30, sp and nzcv are already saved.
+    ldr x0, [x28, #CPU_REFILL_RET]
+    str x0, [x28, #CPU_HELPER_RET]
+    str x0, [x28, #CPU_HELPER_FROM]
+    ldr x1, [x28, #0x130]
+    SAVE_X19_X29
+    SAVE_FP_ONLY
+    b Lhelper_call
 
 // hv_chain_thunk: a chainable exit's slow side. The site did `str x30, [x28, #x30]`
 // and `blr`; x30 points at {slot address, target VA}. Follows the slot when
@@ -296,14 +357,7 @@ _hv_chain_thunk:
 // with x7 still the VA. Saves only what C may clobber, as the refill does.
 _hv_ijc_thunk:
     str x30, [x28, #CPU_REFILL_RET]
-    stp x0, x1, [x28, #0]
-    stp x2, x3, [x28, #16]
-    stp x4, x5, [x28, #32]
-    stp x8, x9, [x28, #64]
-    stp x10, x11, [x28, #80]
-    stp x12, x13, [x28, #96]
-    str x14, [x28, #112]
-    stp x16, x17, [x28, #128]
+    SAVE_CALLER_GPRS
     str x7, [x28, #0x130]   // spill[3]: free at a block's end, where these lookups are
     mrs x15, nzcv
     str x15, [x28, #CPU_NZCV]
@@ -320,14 +374,7 @@ _hv_ijc_thunk:
     mov sp, x0
     ldr x0, [x28, #CPU_NZCV]
     msr nzcv, x0
-    ldp x0, x1, [x28, #0]
-    ldp x2, x3, [x28, #16]
-    ldp x4, x5, [x28, #32]
-    ldp x8, x9, [x28, #64]
-    ldp x10, x11, [x28, #80]
-    ldp x12, x13, [x28, #96]
-    ldr x14, [x28, #112]
-    ldp x16, x17, [x28, #128]
+    LOAD_CALLER_GPRS
     ldr x7, [x28, #0x130]
     ldr x30, [x28, #240]
     cbz x6, 1f
@@ -370,17 +417,10 @@ _hv_xjump_thunk:
     cbnz x15, 1f
     ldr x6, [x6, #24]
     br x6
-1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
+1:  // a miss: as hv_ijc_thunk, then leave without reloading/re-saving if not made yet
     ldr x7, [x28, #CPU_REFILL_RET]
     str x30, [x28, #240]
-    stp x0, x1, [x28, #0]
-    stp x2, x3, [x28, #16]
-    stp x4, x5, [x28, #32]
-    stp x8, x9, [x28, #64]
-    stp x10, x11, [x28, #80]
-    stp x12, x13, [x28, #96]
-    str x14, [x28, #112]
-    stp x16, x17, [x28, #128]
+    SAVE_CALLER_GPRS
     mrs x15, nzcv
     str x15, [x28, #CPU_NZCV]
     mov x15, sp
@@ -392,24 +432,25 @@ _hv_xjump_thunk:
     ldr w2, [x7]
     and w2, w2, #0x7fffffff
     bl _hv_ijc_resolve
+    cbz x0, Lxjump_exit
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
     ldr x0, [x28, #CPU_NZCV]
     msr nzcv, x0
-    ldp x0, x1, [x28, #0]
-    ldp x2, x3, [x28, #16]
-    ldp x4, x5, [x28, #32]
-    ldp x8, x9, [x28, #64]
-    ldp x10, x11, [x28, #80]
-    ldp x12, x13, [x28, #96]
-    ldr x14, [x28, #112]
-    ldp x16, x17, [x28, #128]
+    LOAD_CALLER_GPRS
     ldr x30, [x28, #240]
-    ldr x7, [x28, #CPU_REFILL_RET]
-    cbz x6, 3f
     isb                           // as in hv_ijc_thunk
     br x6
+Lxjump_exit:
+    // sp is already CPU_HOST_SP; caller-saved GPRs, x30, sp and nzcv are already saved.
+    ldr x7, [x28, #CPU_REFILL_RET]
+    ldr x0, [x7, #8]
+    str x0, [x28, #CPU_PC]
+    str xzr, [x28, #CPU_MISS_SITE]
+    SAVE_X19_X29
+    SAVE_FP_ONLY
+    b Lrestore_host
 3:  stp x0, x1, [x28]             // leave with pc = the target (and the guest's x30: hv_exit saves it)
     ldr x0, [x7, #8]
     str x0, [x28, #CPU_PC]

@@ -125,6 +125,7 @@ static int init_rest(HvMachine *m) {
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
+        p->pwc_gen[0] = p->pwc_gen[1] = 1;
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
         p->ucode = calloc(1u << HV_UCODE_BITS, 8);
         p->cid_chunks = calloc(65536, sizeof *p->cid_chunks);
@@ -342,10 +343,13 @@ void hv_cpu_wake(HvCpu *cpu) {
     __asm__ volatile("sev" ::: "memory");
     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
     HvPerCpu *p = cpu->pc_state;
-    pthread_mutex_lock(&p->wake_mu);
-    p->wake_pending = 1;
-    pthread_cond_signal(&p->wake_cv);
-    pthread_mutex_unlock(&p->wake_mu);
+    __atomic_store_n(&p->wake_pending, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&p->wake_sleeping, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&p->wake_mu);
+        p->wake_pending = 1;
+        pthread_cond_signal(&p->wake_cv);
+        pthread_mutex_unlock(&p->wake_mu);
+    }
 }
 
 void hv_machine_kick_all(HvMachine *m) {

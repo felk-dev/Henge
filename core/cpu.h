@@ -51,6 +51,15 @@ typedef struct HvTcrHalf {
     uint8_t epd, hpd;
 } HvTcrHalf;
 
+#define HV_PWC_BITS 7
+#define HV_PWC_SIZE (1u << HV_PWC_BITS)
+typedef struct HvPwcEntry {
+    uint64_t gen;  /* ((uint64_t)pwc_gen[hi] << 32) | pwc_slot_gen[slot]; 0 = empty */
+    uint64_t tag;  /* VA[55:25] | (hi << 32) | (hpd << 33) | (start_level << 34) */
+    uint64_t ttbr; /* TTBR base PA (OA_MASK & ~1ull) */
+    uint64_t base; /* 16 KB-aligned L3 table PA | ap_table | (pxn_table << 2) | (uxn_table << 3) */
+} HvPwcEntry;
+
 /* Guest CPU state. While a translated block runs, host x28 points here and the
    guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
    Guest x18, x28 and SP stay in this struct: Darwin reserves host x18, and the
@@ -142,6 +151,8 @@ typedef struct HvCpu {
     uint64_t tcr_cached;
     uint8_t tcr_valid;
     HvTcrHalf tcr_half[2];
+    HvPwcEntry pwc[HV_PWC_SIZE];
+    uint32_t pwc_seen_gen[2];
     uint64_t sctlr_seen;     /* MMU/FP state the current TLB contents were filled under */
     uint64_t timer_due;      /* host time this CPU's timer next fires (the dispatcher's last tick said), 0: none */
     /* TLB slots (table << HV_TLB_BITS | index) filled with user addresses since the
