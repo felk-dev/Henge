@@ -81,6 +81,37 @@ static BOOL is_branded_chrome(NSString *app) {
     return [[NSFileManager defaultManager] fileExistsAtPath:fw];
 }
 
+static BOOL is_electron_app(NSString *app) {
+    NSString *fw = [app stringByAppendingPathComponent:@"Contents/Frameworks/Electron Framework.framework"];
+    return [[NSFileManager defaultManager] fileExistsAtPath:fw];
+}
+
+/* Unix domain sockets (VS Code's 1.15-main.sock) have a 103-byte sun_path limit, which iOS's
+   /var/mobile/Containers/Data/Application/<UUID>/Library/Application Support/Mac Apps/<Name> exceeds.
+   Give Electron apps a short 2-hex symlink in tmp/ pointing to the persistent Application Support dir. */
+static NSString *short_electron_data_dir(NSString *targetDir, NSString *appName) {
+#if !TARGET_OS_OSX
+    NSString *home = NSHomeDirectory();
+    if ([home hasPrefix:@"/private/var/"]) home = [home substringFromIndex:8];
+    NSString *tmp = [home stringByAppendingPathComponent:@"tmp"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
+    uint32_t h = 2166136261u;
+    for (const char *p = appName.UTF8String; p && *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+    for (uint32_t step = 0; step < 256; step++) {
+        NSString *link = [tmp stringByAppendingPathComponent:[NSString stringWithFormat:@"%02x", (h + step) & 0xffu]];
+        NSString *existing = [fm destinationOfSymbolicLinkAtPath:link error:nil];
+        if (existing) {
+            if ([existing isEqualToString:targetDir]) return link;
+            continue;
+        }
+        if ([fm fileExistsAtPath:link]) continue;
+        if ([fm createSymbolicLinkAtPath:link withDestinationPath:targetDir error:nil]) return link;
+    }
+#endif
+    return targetDir;
+}
+
 /* What the app's main is given: for a browser built on Chromium (Chrome's open-source build, Electron and CEF apps
    alike) the switches that keep it in one process, without a JIT, drawing in software: what iOS allows. */
 static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
@@ -99,10 +130,12 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
         if ([n isEqualToString:@"Electron Framework.framework"]) electron = YES;
     }
     if (chromium) {
+        NSString *appName = app.lastPathComponent.stringByDeletingPathExtension;
         NSString *data = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
-            stringByAppendingPathComponent:[@"Mac Apps/" stringByAppendingString:app.lastPathComponent.stringByDeletingPathExtension]];
+            stringByAppendingPathComponent:[@"Mac Apps/" stringByAppendingString:appName]];
         [[NSFileManager defaultManager] createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:nil];
-        [args addObject:[@"--user-data-dir=" stringByAppendingString:data]];
+        NSString *userData = electron ? short_electron_data_dir(data, appName) : data;
+        [args addObject:[@"--user-data-dir=" stringByAppendingString:userData]];
         if (electron && !getenv("HENGE_TL_ELECTRON_SINGLE"))
             /* Electron does not run as one process (its windows wait for a renderer that never comes): its helpers run
                as processes inside Henge, as few as it allows. */
@@ -334,7 +367,7 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
         /* The app's code sees its bundle as the main bundle; Henge keeps its own (tl_bundle.m). */
         if (tl_adopt_main_bundle(app_path)) fprintf(stderr, "henge: tl: %s has no bundle identifier\n", app_path);
         g_args = arguments_for(g_app, @(info.executable));
-        if ([g_args containsObject:@"--single-process"]) {
+        if ([g_args containsObject:@"--single-process"] && !is_electron_app(g_app)) {
             size_t keep_host = (host.used + ((size_t)192 << 20) + 0x3FFFull) & ~(size_t)0x3FFFull;
             if (keep_host < host.size) {
                 host.size = keep_host;
@@ -406,8 +439,27 @@ int henge_tl_app_run(void) {
             CFRunLoopAddTimer(CFRunLoopGetMain(), d, kCFRunLoopCommonModes);
             CFRelease(d);
         }
+    char *orig_home = NULL;
+#if !TARGET_OS_OSX
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (docs.length) {
+        const char *cur_home = getenv("HOME");
+        if (cur_home) orig_home = strdup(cur_home);
+        NSString *macHome = [docs stringByAppendingPathComponent:@"Mac Apps/.home"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *sub in @[@"", @"Documents", @"Desktop", @"Downloads", @"Library/Application Support", @"Library/Caches"])
+            [fm createDirectoryAtPath:[macHome stringByAppendingPathComponent:sub]
+                withIntermediateDirectories:YES attributes:nil error:nil];
+        setenv("HOME", macHome.UTF8String, 1);
+        fprintf(stderr, "henge: tl: HOME=%s\n", macHome.UTF8String);
+    }
+#endif
     fprintf(stderr, "henge: tl: running the app's main on the main thread\n");
     int rc = tl_run_main(g_exe, argc, argv, envp);
+    if (orig_home) {
+        setenv("HOME", orig_home, 1);
+        free(orig_home);
+    }
     fprintf(stderr, "henge: tl: the app's main returned %d\n", rc);
     return rc;
 }

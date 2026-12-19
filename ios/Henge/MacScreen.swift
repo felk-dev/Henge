@@ -1055,6 +1055,7 @@ final class MacScreenHub: ObservableObject {
     static let shared = MacScreenHub()
     weak var view: MacScreenUIView?
     @Published private(set) var windows: [MacWindowEntry] = []
+    @Published var exitCode: Int32?
 
     func windowChanged() {
         view?.refresh()
@@ -1181,6 +1182,22 @@ struct MacAppScreen: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.black.opacity(0.55), in: Capsule()).padding(16)
             }
+            if let rc = hub.exitCode {
+                VStack(spacing: 10) {
+                    Text("\(app.name) exited (code \(rc))")
+                        .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                    Text("Check henge-native.log for details.")
+                        .font(.system(size: 13)).foregroundStyle(.white.opacity(0.75))
+                    Button("Close") { dismiss() }
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(.horizontal, 18).padding(.vertical, 8)
+                        .background(.white.opacity(0.9), in: Capsule())
+                        .foregroundStyle(.black)
+                }
+                .padding(20)
+                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            }
         }
         .statusBarHidden()
         .task { await start() }
@@ -1189,6 +1206,7 @@ struct MacAppScreen: View {
     private func start() async {
         guard !started else { return }
         started = true
+        hub.exitCode = nil
         // 2x at most: the Mac's screen is shown scaled down to fit, and the app draws in software
         henge_tl_app_set_screen(screen.width, screen.height, min(UIScreen.main.scale, 2))
         henge_tl_app_on_change { MacScreenHub.shared.windowChanged() }
@@ -1207,6 +1225,7 @@ struct MacAppScreen: View {
         status = "Starting…"
         henge_tl_app_run_soon { rc in
             HengeLog.log("macapps", "the app's main returned \(rc)")
+            DispatchQueue.main.async { MacScreenHub.shared.exitCode = rc }
         }
         try? await Task.sleep(nanoseconds: 4_000_000_000)
         status = ""
