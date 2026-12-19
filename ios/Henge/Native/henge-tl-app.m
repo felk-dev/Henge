@@ -485,10 +485,26 @@ const void *henge_tl_app_top_windows(void) {
     }
 }
 
+static void log_window_action(const char *op, long target_num, NSWindow *w) {
+    char order[128] = "";
+    size_t pos = 0;
+    for (NSWindow *sw in shown()) {
+        if (!is_top_window(sw)) continue;
+        int n = snprintf(order + pos, sizeof order - pos, "%s%ld", pos ? "," : "", (long)sw.windowNumber);
+        if (n <= 0 || (size_t)n >= sizeof order - pos) break;
+        pos += (size_t)n;
+    }
+    NSWindow *kw = NSApp.keyWindow;
+    fprintf(stderr, "henge: tl: win %s target=%ld cls=%s key=%ld order=[%s]\n",
+            op, target_num, w ? object_getClassName(w) : "(nil)",
+            kw ? (long)kw.windowNumber : -1L, order);
+}
+
 void henge_tl_app_focus_window(long window_number) {
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
         NSWindow *w = [NSApp windowWithWindowNumber:(NSInteger)window_number];
         if (w && w.isVisible) [w makeKeyAndOrderFront:nil];
+        log_window_action("focus", window_number, w);
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
 }
@@ -497,6 +513,7 @@ void henge_tl_app_close_window(long window_number) {
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
         NSWindow *w = [NSApp windowWithWindowNumber:(NSInteger)window_number];
         if (w) [w performClose:nil];
+        log_window_action("close", window_number, w);
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
 }

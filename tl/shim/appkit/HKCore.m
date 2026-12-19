@@ -903,6 +903,11 @@ static void add_family(NSMutableArray *out, NSWindow *w, NSArray *order, int dep
 static void restack(void) {
     NSArray *order = [g_windows copy];
     NSMutableArray *tops = [NSMutableArray array];
+    /* Order top-level families by each root window's own position in g_windows, not by a child's stale
+       position (moving a parent with children to the front would otherwise be undone immediately). */
+    for (NSWindow *w in order) {
+        if (!w.parentWindow && ![tops containsObject:w]) [tops addObject:w];
+    }
     for (NSWindow *w in order) {
         NSWindow *t = top_parent(w);
         if (![tops containsObject:t]) [tops addObject:t];
@@ -942,6 +947,8 @@ static void restack(void) {
         NSWindow *rel = other ? [NSApp windowWithWindowNumber:other] : nil;
         NSUInteger at = rel ? [g_windows indexOfObjectIdenticalTo:rel] : 0;
         [g_windows insertObject:self atIndex:at == NSNotFound ? 0 : at];
+        restack();
+        tell_presenter(self, 1);
     }
 }
 - (void)hk_hide {
