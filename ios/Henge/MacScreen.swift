@@ -548,30 +548,32 @@ private final class MacIMEView: UITextView, UITextViewDelegate {
         performTextEdit { super.replace(range, withText: text) }
     }
 
+    private func performDiscardReset(epoch: UInt64) {
+        guard compositionEpoch == epoch && (markedTextRange != nil || !lastMarked.isEmpty) else { return }
+        isInternalUpdate = true
+        defer { isInternalUpdate = false }
+        deferredSyncScheduled = false
+        inputDelegate?.selectionWillChange(self)
+        inputDelegate?.textWillChange(self)
+        if markedTextRange != nil { super.unmarkText() }
+        text = " "
+        selectedRange = NSRange(location: 1, length: 0)
+        lastCommitted = " "
+        lastMarked = ""
+        lastMarkedSel = NSRange(location: 0, length: 0)
+        inputDelegate?.textDidChange(self)
+        inputDelegate?.selectionDidChange(self)
+    }
+
     func discardMarkedTextFromAppKit() {
         guard markedTextRange != nil || !lastMarked.isEmpty else { return }
         let epoch = compositionEpoch
-        let reset = { [weak self] in
-            guard let self else { return }
-            guard self.compositionEpoch == epoch && (self.markedTextRange != nil || !self.lastMarked.isEmpty) else { return }
-            self.isInternalUpdate = true
-            defer { self.isInternalUpdate = false }
-            self.deferredSyncScheduled = false
-            self.inputDelegate?.selectionWillChange(self)
-            self.inputDelegate?.textWillChange(self)
-            if self.markedTextRange != nil { super.unmarkText() }
-            self.text = " "
-            self.selectedRange = NSRange(location: 1, length: 0)
-            self.lastCommitted = " "
-            self.lastMarked = ""
-            self.lastMarkedSel = NSRange(location: 0, length: 0)
-            self.inputDelegate?.textDidChange(self)
-            self.inputDelegate?.selectionDidChange(self)
-        }
         if editDepth > 0 || inAppKitCall {
-            DispatchQueue.main.async(execute: reset)
+            DispatchQueue.main.async { [weak self] in
+                self?.performDiscardReset(epoch: epoch)
+            }
         } else {
-            reset()
+            performDiscardReset(epoch: epoch)
         }
     }
 
