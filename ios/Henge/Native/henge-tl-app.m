@@ -139,7 +139,12 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
             @"--no-sandbox", @"--test-type", /* no "unsupported command-line flag" bar over the page */
             @"--js-flags=--jitless", @"--use-mock-keychain", @"--no-first-run",
             @"--no-default-browser-check", @"--disable-component-update", @"--disable-background-networking",
-            @"--disable-gpu", @"--disable-gpu-compositing", @"--disable-software-rasterizer", @"--window-position=0,0",
+            @"--disable-gpu", @"--disable-gpu-compositing", @"--disable-software-rasterizer",
+            /* Skip AVFoundation/DeckLink camera probing in VideoCaptureService: under --single-process
+               InProcessUtilityThread has no CFRunLoop, so VideoCaptureDeviceFactoryApple aborts on
+               EnsureRunsOnCFRunLoopEnabledThread(). */
+            @"--video-capture-use-virtual-devices-only",
+            @"--window-position=0,0",
             [NSString stringWithFormat:@"--window-size=%d,%d", (int)g_presenter.screen_size.width, (int)g_presenter.screen_size.height],
         ]];
     }
