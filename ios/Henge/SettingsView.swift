@@ -13,7 +13,9 @@ struct SettingsView: View {
     @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
     @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = true
     @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
-    @AppStorage(EngineTuning.superblocksKey) private var superblocks = false
+    @AppStorage(EngineTuning.superblocksKey) private var superblocks = true
+    @AppStorage(EngineTuning.statsIntervalKey) private var statsInterval = 0
+    @AppStorage(EngineTuning.blkStatsIntervalKey) private var blkStatsInterval = 0
     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
@@ -145,8 +147,26 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
+                Section("Diagnostics") {
+                    Picker("Engine stats (HV_STATS)", selection: $statsInterval) {
+                        Text("Off").tag(0)
+                        Text("5 s").tag(5)
+                        Text("10 s").tag(10)
+                    }
+                    Picker("Disk stats (HV_BLK_STATS)", selection: $blkStatsInterval) {
+                        Text("Off").tag(0)
+                        Text("5 s").tag(5)
+                        Text("10 s").tag(10)
+                    }
+                    Text("Logs periodic JIT/MMU and virtio-blk worker stats to henge.log and henge-native.log. Engine stats add measurable overhead; turn off after measuring. Changes apply the next time a Mac starts.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
                 Section("Log") {
                     ShareLink(item: HengeLog.logFileURL) { Label("Share henge.log", systemImage: "square.and.arrow.up") }
+                    if FileManager.default.fileExists(atPath: HengeLog.nativeLogURL.path) {
+                        ShareLink(item: HengeLog.nativeLogURL) { Label("Share henge-native.log", systemImage: "square.and.arrow.up") }
+                    }
                 }
                 .listRowBackground(Desk.card)
             }
