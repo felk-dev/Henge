@@ -69,6 +69,7 @@ typedef struct HvBlock {
 /* Counters for --stats: where the time goes. */
 typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
+    uint64_t jit_recycles, jit_recycle_ticks, jit_retained_hits; /* evictions, eviction time and retained hash hits */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
@@ -220,6 +221,8 @@ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHAS
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
 #define HV_REQ_IJC_RESET 2u /* drop the branch cache (code changed) */
 
+enum { HV_JIT_FLUSH_ALL = 1, HV_JIT_RECYCLE = 2 };
+
 typedef struct HvMachine {
     int locks_initialized;
     HvRam ram[HV_MAX_RAM];
@@ -231,9 +234,13 @@ typedef struct HvMachine {
     HvJitRegion jit;
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
-    int nblocks;
+    int nblocks;         /* blocks published in the active bank */
+    struct {
+        size_t words;
+        uint32_t blocks, slots;
+    } jit_saved[HV_JIT_BANKS]; /* allocation counts for banks other than jit.bank */
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
-    int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
+    int flush_pending;   /* HV_JIT_FLUSH_ALL or HV_JIT_RECYCLE; applied after the CPUs leave JIT code */
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.
@@ -279,7 +286,7 @@ typedef struct HvMachine {
        HvRam.xhead through slot_xnext (slot + 1, 0 at the end); a slot is on one at a time, until the page's code changes. */
     uint64_t *slot_xa, *slot_xpa;
     uint32_t *slot_xnext, nxchained;
-    uint32_t nslots;
+    uint32_t nslots;         /* slots allocated in the active bank */
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
     int ncpus;
@@ -299,6 +306,9 @@ typedef struct HvMachine {
     pthread_cond_t big_cv;
     uint64_t big_next, big_serving;
     int stats_interval;  /* seconds between --stats lines, 0 = off */
+    HvStats stats_previous;
+    uint64_t stats_start, stats_at;
+    double stats_cpu_busy;
     /* --profile: host PCs of the CPU thread sampled every millisecond, drained by the stats line. */
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
@@ -314,11 +324,30 @@ static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     return (uint32_t)(h ^ (h >> 29)) & (HV_BLOCK_HASH - 1);
 }
 
+static inline uint32_t hv_block_bucket(const HvMachine *m, uint32_t h, uint32_t bank) {
+    const uint32_t buckets = HV_BLOCK_HASH / HV_JIT_BANKS;
+    return m->jit.bank_words ? bank * buckets + (h & (buckets - 1)) : h;
+}
+
 /* Lock-free: blocks are only added (release store) until a flush, which stops every CPU. */
 static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
-    for (HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
-        if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
+    uint32_t banks = hv_jit_bank_count(&m->jit);
+    uint32_t bank = m->jit.bank;
+    for (uint32_t i = 0; i < banks; i++) {
+        uint32_t bucket = hv_block_bucket(m, h, bank);
+        for (HvBlock *b = __atomic_load_n(&m->hash[bucket], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
+            if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
+        bank = (bank - 1) & (banks - 1);
+    }
     return NULL;
+}
+
+static inline size_t hv_machine_jit_words(const HvMachine *m) {
+    size_t words = __atomic_load_n(&m->jit.used, __ATOMIC_RELAXED);
+    if (m->jit.bank_words)
+        for (uint32_t i = 0; i < HV_JIT_BANKS; i++)
+            if (i != m->jit.bank) words += m->jit_saved[i].words;
+    return words;
 }
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes);

@@ -447,7 +447,7 @@ static void sha_hook(HvCpu *c) {
                         HvMachine *mm = hv_vm_machine();
                         mm->stop_hook = memcmp_hook;
                         mm->stop_pc = c->pc - 0x2274914ull; /* bcmp */
-                        mm->flush_pending = 1;
+                        __atomic_store_n(&mm->flush_pending, HV_JIT_FLUSH_ALL, __ATOMIC_SEQ_CST);
                     }
                 }
             }
@@ -764,7 +764,7 @@ static void *input_thread(void *unused) {
                 hm->stop_hook = getenv("HV_HOOK_BCMP") ? memcmp_hook : sha_hook;
                 hm->stop_pc = getenv("HV_HOOK_BCMP") ? va - 0x2274914ull : va;
                 }
-                hm->flush_pending = 1;
+                __atomic_store_n(&hm->flush_pending, HV_JIT_FLUSH_ALL, __ATOMIC_SEQ_CST);
             }
         }
         else if (!strncmp(line, "find ", 5)) { /* bytes in hex: where in guest RAM, and what is around them */

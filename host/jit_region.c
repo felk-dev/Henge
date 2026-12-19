@@ -60,6 +60,15 @@ void hv_jit_region_close(HvJitRegion *region) {
     memset(region, 0, sizeof *region);
 }
 
+int hv_jit_enable_recycling(HvJitRegion *region) {
+    const size_t alignment = 16384 / sizeof(uint32_t);
+    size_t words = region->capacity / HV_JIT_BANKS;
+    words -= words % alignment;
+    if (words < (1u << 20) / sizeof(uint32_t) || region->used || region->limit) return -1;
+    region->bank_words = words;
+    return 0;
+}
+
 void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t bytes) {
     /* One instruction may be rewritten while other CPUs run it (chaining a branch).
        memcpy may copy a word in pieces, and a CPU fetching in between takes half of
@@ -141,12 +150,16 @@ void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t cou
 /* Any thread: an even number of words (blocks stay 8-byte aligned), taken atomically. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
     words = (words + 1) & ~(size_t)1;
-    size_t at = __atomic_fetch_add(&region->used, words, __ATOMIC_RELAXED);
-    size_t cap = region->limit && region->limit < region->capacity ? region->limit : region->capacity;
-    if (at + words > cap) return NULL; /* full: the flush resets used */
-    return region->base + at;
+    size_t cap = region->bank_words ? region->bank_words : region->capacity;
+    if (region->limit && region->limit < cap) cap = region->limit;
+    size_t at = __atomic_load_n(&region->used, __ATOMIC_RELAXED);
+    do {
+        if (at > cap || words > cap - at) return NULL;
+    } while (!__atomic_compare_exchange_n(&region->used, &at, at + words, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return region->base + region->bank * region->bank_words + at;
 }
 
 void hv_jit_reset(HvJitRegion *region) {
+    region->bank = 0;
     region->used = 0;
 }

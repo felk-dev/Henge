@@ -406,8 +406,10 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
     uint64_t xa = same_page ? 0 : cross_addend(e, target);
     if (same_page || xa) {
-        slot_index = __atomic_fetch_add(&e->m->nslots, 1, __ATOMIC_RELAXED); /* translations run in parallel */
-        if (slot_index >= e->m->max_slots) slot_index = ~0u; /* out of slots until the next flush: no chaining */
+        HvMachine *m = e->m;
+        uint32_t slots_per_bank = m->max_slots / hv_jit_bank_count(&m->jit);
+        uint32_t index = __atomic_fetch_add(&m->nslots, 1, __ATOMIC_RELAXED); /* translations run in parallel */
+        if (index < slots_per_bank) slot_index = m->jit.bank * slots_per_bank + index;
     }
     if (slot_index == ~0u) {
         /* Another page may be remapped under us, so look it up by VA instead of chaining. */
@@ -2080,7 +2082,8 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
     if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold) {
         size_t want = JIT_CHUNK_WORDS;
-        if (want > m->jit.capacity) want = m->jit.capacity;
+        size_t capacity = m->jit.bank_words ? m->jit.bank_words : m->jit.capacity;
+        if (want > capacity) want = capacity;
         if (want < (size_t)hot + cold) want = (size_t)hot + cold;
         uint32_t *p = hv_jit_reserve(&m->jit, want);
         if (!p) {
@@ -2120,7 +2123,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
             /* Only to this CPU's own blocks: one another CPU just wrote must be
                entered through an isb first (the dispatcher, a light lookup). */
-            if (tb && tb->maker == b->maker) code = tb->code;
+            if (tb && tb->maker == b->maker && hv_jit_code_bank(&m->jit, tb->code) == m->jit.bank) code = tb->code;
         }
         if (!code) continue;
         m->slots[slot] = (uint64_t)(uintptr_t)code;

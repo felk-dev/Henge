@@ -6,6 +6,7 @@ import Foundation
 enum EngineTuning {
     static let refreshKey = "henge.perf.hz"
     static let superblocksKey = "henge.perf.superblocks"
+    static let jitRecycleKey = "henge.perf.jitRecycle"
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
     static let statsIntervalKey = "henge.diag.statsInterval"
@@ -26,6 +27,11 @@ enum EngineTuning {
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }
         let superblocksOn = d.object(forKey: superblocksKey) as? Bool ?? true
         env["HV_SUPERBLOCKS"] = superblocksOn ? "1" : "0"
+        if d.bool(forKey: jitRecycleKey) {
+            env["HV_JIT_RECYCLE"] = "1"
+        } else {
+            unsetenv("HV_JIT_RECYCLE")
+        }
         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
         let statsSec = d.integer(forKey: statsIntervalKey)

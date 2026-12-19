@@ -156,13 +156,13 @@ static struct sigaction prior_ill, prior_bus, prior_segv;
 static void on_ill(int sig, siginfo_t *info, void *ctx) {
     ucontext_t *uc = ctx;
     uint64_t pc = uc->uc_mcontext->__ss.__pc, rx = (uint64_t)(uintptr_t)m.jit.base, size = (uint64_t)m.jit.capacity * 4;
-    uint64_t used = (uint64_t)m.jit.used * 4;
+    uint64_t used = (uint64_t)hv_machine_jit_words(&m) * 4;
     int in_rx = pc >= rx && pc < rx + size;
     int fetch = (uint64_t)(uintptr_t)info->si_addr == pc;
     if (sig == SIGILL || in_rx || fetch) {
         fprintf(stderr, "hengevm: signal %d in translated code: pc %llx (rx %llx size %llx used %llx, pc is rx%+lld), full flushes %llu, lr %llx, addr %p\n",
                 sig, (unsigned long long)pc, (unsigned long long)rx, (unsigned long long)size, (unsigned long long)used, (long long)(pc - rx),
-                (unsigned long long)m.stats.block_flushes, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
+                (unsigned long long)m.stats.flush_full, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
         for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%llx%c", i, (unsigned long long)uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? '\n' : ' ');
         fprintf(stderr, "\n");
         fprintf(stderr, "sp=%llx ram %llx size %llx\n", (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size);
@@ -189,7 +189,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
         { /* x15 after a chained exit's check: the literal it loaded. Which exits, and where do they go now? */
             uint64_t x15 = uc->uc_mcontext->__ss.__x[15];
             const uint32_t *w15 = (const uint32_t *)(uintptr_t)rx;
-            uint64_t n15 = used / 4 < m.jit.capacity ? used / 4 : m.jit.capacity;
+            uint64_t n15 = !m.jit.bank_words && used / 4 < m.jit.capacity ? used / 4 : m.jit.capacity;
             int shown = 0;
             for (uint64_t k = 0; k + 8 < n15 && shown < 12; k++) {
                 if ((w15[k] & 0xff00001fu) != 0x5800000fu) continue; /* ldr x15, literal */
@@ -280,6 +280,11 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
     m.log = c->log;
     m.gen_checks = getenv("HV_JIT_POISON") != NULL;
+    const char *recycle = getenv("HV_JIT_RECYCLE");
+    if (recycle && atoi(recycle) && !m.gen_checks && hv_knob[HV_K_JITCAP] <= 0 &&
+        hv_jit_enable_recycling(&m.jit) == 0)
+        fprintf(stderr, "hengevm: JIT cache recycles one of %u banks at a time (%zu MiB per bank)\n",
+                HV_JIT_BANKS, m.jit.bank_words * sizeof(uint32_t) >> 20);
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
