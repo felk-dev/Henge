@@ -676,8 +676,33 @@ void henge_tl_app_key_sync(int down, unsigned short keycode, const char *chars, 
 }
 
 void henge_tl_app_backspace_sync(void) {
+    id client = active_text_client();
+    BOOL hm0 = NO;
+    NSRange sel0 = NSMakeRange(NSNotFound, 0);
+    if (client) client_query_state(client, &hm0, &sel0, NULL);
     henge_tl_app_key_sync(1, 51, "\x7f", 0);
     henge_tl_app_key_sync(0, 51, "\x7f", 0);
+    /* iOS hardware Korean IME composes syllables via deleteBackward + insertText (no markedText).
+       When Omnibox inline autocomplete highlights a suffix (sel0.location > 0 && sel0.length > 0),
+       the first Backspace only clears that highlighted selection and leaves the preceding syllable
+       intact, causing every syllable to double. If the selection collapsed synchronously without
+       moving the caret backward, send a second Backspace to delete the replaced character. */
+    if (client && !hm0 && sel0.location != NSNotFound && sel0.location > 0 &&
+        sel0.length > 0 && sel0.length != NSNotFound) {
+        NSRange sel1 = NSMakeRange(NSNotFound, 0);
+        client_query_state(client, NULL, &sel1, NULL);
+        if (sel1.location == sel0.location && sel1.length == 0) {
+            henge_tl_app_key_sync(1, 51, "\x7f", 0);
+            henge_tl_app_key_sync(0, 51, "\x7f", 0);
+            NSRange sel2 = NSMakeRange(NSNotFound, 0);
+            client_query_state(client, NULL, &sel2, NULL);
+            ime_diag("bs cls=%s sel=(%ld,%lu)->(%ld,%lu)->(%ld,%lu) extra=1",
+                     object_getClassName(client),
+                     range_loc_log(sel0), (unsigned long)sel0.length,
+                     range_loc_log(sel1), (unsigned long)sel1.length,
+                     range_loc_log(sel2), (unsigned long)sel2.length);
+        }
+    }
 }
 
 /* ---- the menu bar's menus, for MacScreenView's menu button ---- */
