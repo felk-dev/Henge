@@ -1025,9 +1025,14 @@ struct MacMenuButton: UIViewRepresentable {
             }
             let enabled = it["enabled"] as? Bool ?? true
             let state = it["state"] as? Int ?? 0
+            let winNum = it["window"] as? Int
             let a = UIAction(title: title, attributes: enabled ? [] : .disabled,
                              state: state > 0 ? .on : state < 0 ? .mixed : .off) { _ in
-                path.withUnsafeBufferPointer { henge_tl_app_menu_choose($0.baseAddress, Int32(path.count)) }
+                if let winNum {
+                    henge_tl_app_focus_window(winNum)
+                } else {
+                    path.withUnsafeBufferPointer { henge_tl_app_menu_choose($0.baseAddress, Int32(path.count)) }
+                }
             }
             groups[groups.count - 1].append(a)
         }
@@ -1037,16 +1042,50 @@ struct MacMenuButton: UIViewRepresentable {
     }
 }
 
+/// A top-level titled window (main browser window or popup) shown in the floating switcher bar.
+struct MacWindowEntry: Identifiable, Equatable {
+    let id: Int
+    let title: String
+    let isKey: Bool
+    let isClosable: Bool
+}
+
 /// Where Henge's AppKit's "a window changed" lands (a C callback, on the main thread).
-final class MacScreenHub {
+final class MacScreenHub: ObservableObject {
     static let shared = MacScreenHub()
     weak var view: MacScreenUIView?
+    @Published private(set) var windows: [MacWindowEntry] = []
+
+    func windowChanged() {
+        view?.refresh()
+        refreshWindows()
+    }
+
+    func refreshWindows() {
+        var next: [MacWindowEntry] = []
+        if let raw = henge_tl_app_top_windows(),
+           let arr = Unmanaged<NSArray>.fromOpaque(raw).takeRetainedValue() as? [[String: Any]] {
+            next.reserveCapacity(arr.count)
+            for (idx, d) in arr.enumerated() {
+                guard let num = d["number"] as? Int else { continue }
+                let rawTitle = (d["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = rawTitle.isEmpty ? "Window \(idx + 1)" : rawTitle
+                let isKey = d["key"] as? Bool ?? false
+                let isClosable = d["closable"] as? Bool ?? true
+                next.append(MacWindowEntry(id: num, title: title, isKey: isKey, isClosable: isClosable))
+            }
+        }
+        if next != windows {
+            windows = next
+        }
+    }
 }
 
 /// The full-screen place a windowed Mac app runs in: loads it, enters its main, shows its windows.
 struct MacAppScreen: View {
     let app: MacApp
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var hub = MacScreenHub.shared
     @State private var status = "Loading…"
     @State private var started = false
     @State private var trackpad = UserDefaults.standard.object(forKey: MacScreenUIView.trackpadKey) as? Bool ?? true
@@ -1064,23 +1103,79 @@ struct MacAppScreen: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             MacScreenView(screen: screen).ignoresSafeArea()
-            HStack(spacing: 10) {
-                // Trackpad (fingers move the pointer) or touch (tap where to click).
-                Button {
-                    trackpad.toggle()
-                    MacScreenHub.shared.view?.trackpad = trackpad
-                } label: {
-                    Image(systemName: trackpad ? "cursorarrow" : "hand.point.up.left")
-                        .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-                        .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+            HStack(alignment: .bottom, spacing: 10) {
+                if hub.windows.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(hub.windows) { win in
+                                HStack(spacing: 6) {
+                                    Button {
+                                        henge_tl_app_focus_window(win.id)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "macwindow")
+                                                .font(.system(size: 12, weight: .semibold))
+                                            Text(win.title)
+                                                .font(.system(size: 13, weight: win.isKey ? .semibold : .medium))
+                                                .lineLimit(1)
+                                                .frame(maxWidth: 180, alignment: .leading)
+                                        }
+                                        .foregroundStyle(win.isKey ? Color.black : Color.white.opacity(0.92))
+                                        .padding(.leading, 10)
+                                        .padding(.trailing, win.isClosable ? 2 : 10)
+                                        .padding(.vertical, 8)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    if win.isClosable {
+                                        Button {
+                                            henge_tl_app_close_window(win.id)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(win.isKey ? Color.black.opacity(0.65) : Color.white.opacity(0.75))
+                                                .frame(width: 24, height: 24)
+                                                .contentShape(Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .padding(.trailing, 4)
+                                        .accessibilityLabel("Close \(win.title)")
+                                    }
+                                }
+                                .background(
+                                    win.isKey ? Color.white.opacity(0.92) : Color.black.opacity(0.62),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        win.isKey ? Color.black.opacity(0.12) : Color.white.opacity(0.22),
+                                        lineWidth: 0.75
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 38)
                 }
-                MacMenuButton().frame(width: 38, height: 38)
-                Button { MacScreenHub.shared.view?.toggleKeyboard() } label: {
-                    Image(systemName: "keyboard").font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-                        .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+                Spacer(minLength: 4)
+                HStack(spacing: 10) {
+                    // Trackpad (fingers move the pointer) or touch (tap where to click).
+                    Button {
+                        trackpad.toggle()
+                        MacScreenHub.shared.view?.trackpad = trackpad
+                    } label: {
+                        Image(systemName: trackpad ? "cursorarrow" : "hand.point.up.left")
+                            .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+                    }
+                    MacMenuButton().frame(width: 38, height: 38)
+                    Button { MacScreenHub.shared.view?.toggleKeyboard() } label: {
+                        Image(systemName: "keyboard").font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom).padding(14)
             if !started || !status.isEmpty {
                 Text(status).font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.85))
                     .padding(.horizontal, 12).padding(.vertical, 8)
@@ -1096,7 +1191,7 @@ struct MacAppScreen: View {
         started = true
         // 2x at most: the Mac's screen is shown scaled down to fit, and the app draws in software
         henge_tl_app_set_screen(screen.width, screen.height, min(UIScreen.main.scale, 2))
-        henge_tl_app_on_change { MacScreenHub.shared.view?.refresh() }
+        henge_tl_app_on_change { MacScreenHub.shared.windowChanged() }
         henge_tl_app_on_discard_marked_text { MacScreenHub.shared.view?.discardMarkedTextFromAppKit() }
         let path = app.url.path
         HengeLog.log("macapps", "opening \(app.name) with windows (\(path))")

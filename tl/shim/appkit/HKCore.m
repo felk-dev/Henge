@@ -750,6 +750,12 @@ static SEL delegate_selector(NSString *note, NSString *prefix) {
 - (id<CAAction>)actionForLayer:(CALayer *)layer forKey:(NSString *)event { return (id)[NSNull null]; }
 
 /* A window is filled with its background color, as AppKit's frame view does (windowBackgroundColor by default). */
+- (void)setTitle:(NSString *)title {
+    NSString *next = [title copy];
+    if (_title == next || [_title isEqualToString:next]) return;
+    _title = next;
+    [self hk_changed];
+}
 - (NSColor *)backgroundColor { return _backgroundColor ?: cls_msg([NSColor class], @selector(windowBackgroundColor)); }
 - (void)setBackgroundColor:(NSColor *)color {
     _backgroundColor = color;
@@ -941,8 +947,17 @@ static void restack(void) {
 - (void)hk_hide {
     if (!_visible) return;
     _visible = NO;
-    if (g_key == self) [self resignKeyWindow];
-    if (g_main == self) [self resignMainWindow];
+    BOOL wasKey = (g_key == self), wasMain = (g_main == self);
+    if (wasKey) [self resignKeyWindow];
+    if (wasMain) [self resignMainWindow];
+    if (wasKey || wasMain) {
+        for (NSWindow *w in [g_windows reverseObjectEnumerator]) {
+            if (!w.isVisible || w == self) continue;
+            if (wasKey && !g_key && [w canBecomeKeyWindow]) [w makeKeyWindow];
+            if (wasMain && !g_main && [w canBecomeMainWindow]) [w makeMainWindow];
+            if ((!wasKey || g_key) && (!wasMain || g_main)) break;
+        }
+    }
     tell_presenter(self, 0);
     [self hk_post:@"NSWindowDidChangeOcclusionStateNotification"];
 }
@@ -958,6 +973,7 @@ static void restack(void) {
     [g_key resignKeyWindow];
     g_key = self;
     [self becomeKeyWindow];
+    if (_visible) tell_presenter(self, 1);
 }
 - (void)makeMainWindow {
     if (g_main == self) return;
@@ -1639,6 +1655,27 @@ static void wake_perform(void *info) {}
         NSEventType t = event.type;
         NSWindow *w = event.window;
         if (t == NSEventTypeKeyDown || t == NSEventTypeKeyUp || t == NSEventTypeFlagsChanged) {
+            /* Standard macOS Cmd+` / Cmd+Shift+` window cycling (handled by AppKit/WindowServer on macOS). */
+            if (t == NSEventTypeKeyDown && event.keyCode == 50) {
+                NSEventModifierFlags mods = event.modifierFlags &
+                    (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
+                if (mods == NSEventModifierFlagCommand) {
+                    NSMutableArray<NSWindow *> *top = [NSMutableArray array];
+                    for (NSWindow *tw in g_windows) {
+                        if (tw.isVisible && !tw.parentWindow && tw.level == 0 &&
+                            (tw.styleMask & NSWindowStyleMaskTitled) != 0)
+                            [top addObject:tw];
+                    }
+                    if (top.count > 1) {
+                        BOOL rev = (event.modifierFlags & NSEventModifierFlagShift) != 0;
+                        NSWindow *next = rev ? top[top.count - 2] : top.firstObject;
+                        if (next == g_key) next = rev ? top.firstObject : top[top.count - 2];
+                        [next makeKeyAndOrderFront:nil];
+                        _current = saved;
+                        return;
+                    }
+                }
+            }
             if (t == NSEventTypeKeyDown && (event.modifierFlags & NSEventModifierFlagCommand) && [(id)_mainMenu respondsToSelector:@selector(performKeyEquivalent:)] &&
                 ((BOOL(*)(id, SEL, id))objc_msgSend)((id)_mainMenu, @selector(performKeyEquivalent:), event)) {
             } else {

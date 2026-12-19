@@ -446,6 +446,61 @@ int henge_tl_app_window_frame(int index, double *x, double *y, double *w, double
 
 double henge_tl_app_screen_height(void) { return g_presenter.screen_size.height; }
 
+static BOOL is_top_window(NSWindow *w) {
+    return w.isVisible && !w.parentWindow && w.level == 0 && (w.styleMask & NSWindowStyleMaskTitled) != 0;
+}
+
+static NSArray<NSWindow *> *top_windows_sorted(NSWindow **out_key) {
+    NSMutableArray<NSWindow *> *top = [NSMutableArray array];
+    NSWindow *last = nil;
+    for (NSWindow *w in shown()) {
+        if (!is_top_window(w)) continue;
+        [top addObject:w];
+        last = w;
+    }
+    NSWindow *key = NSApp.keyWindow;
+    if (!key || !is_top_window(key)) key = last;
+    if (out_key) *out_key = key;
+    [top sortUsingComparator:^NSComparisonResult(NSWindow *a, NSWindow *b) {
+        return a.windowNumber < b.windowNumber ? NSOrderedAscending
+             : a.windowNumber > b.windowNumber ? NSOrderedDescending : NSOrderedSame;
+    }];
+    return top;
+}
+
+const void *henge_tl_app_top_windows(void) {
+    @autoreleasepool {
+        NSWindow *key = nil;
+        NSArray<NSWindow *> *ws = top_windows_sorted(&key);
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:ws.count];
+        for (NSWindow *w in ws) {
+            [out addObject:@{
+                @"number" : @(w.windowNumber),
+                @"title" : w.title ?: @"",
+                @"key" : @(w == key),
+                @"closable" : @((w.styleMask & NSWindowStyleMaskClosable) != 0),
+            }];
+        }
+        return (__bridge_retained const void *)out;
+    }
+}
+
+void henge_tl_app_focus_window(long window_number) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        NSWindow *w = [NSApp windowWithWindowNumber:(NSInteger)window_number];
+        if (w && w.isVisible) [w makeKeyAndOrderFront:nil];
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+void henge_tl_app_close_window(long window_number) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        NSWindow *w = [NSApp windowWithWindowNumber:(NSInteger)window_number];
+        if (w) [w performClose:nil];
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
 /* A point on the screen (points, origin bottom left) to the frontmost window under it and a point in it. */
 static NSWindow *window_at(double sx, double sy, CGPoint *local) {
     for (NSWindow *w in [shown() reverseObjectEnumerator]) {
@@ -732,6 +787,25 @@ static NSArray *menu_items(NSMenu *menu, NSArray<NSNumber *> *path, int depth) {
                                     @"path" : here} mutableCopy];
         if (it.submenu && depth < 4) d[@"children"] = menu_items(it.submenu, here, depth + 1);
         [out addObject:d];
+    }
+    if (depth && menu == NSApp.windowsMenu) {
+        NSWindow *key = nil;
+        NSArray<NSWindow *> *ws = top_windows_sorted(&key);
+        if (ws.count) {
+            NSDictionary *last = out.lastObject;
+            if (last && ![last[@"separator"] boolValue])
+                [out addObject:@{@"separator" : @YES, @"path" : path}];
+            for (NSUInteger i = 0; i < ws.count; i++) {
+                NSWindow *w = ws[i];
+                NSString *t = w.title.length ? w.title : [NSString stringWithFormat:@"Window %lu", (unsigned long)(i + 1)];
+                [out addObject:@{
+                    @"title" : t,
+                    @"enabled" : @YES,
+                    @"state" : @(w == key ? 1 : 0),
+                    @"window" : @(w.windowNumber),
+                }];
+            }
+        }
     }
     return out;
 }

@@ -55,6 +55,13 @@ int henge_tl_app_window_count(void);
 void *henge_tl_app_window_layer(int index);
 int henge_tl_app_window_frame(int index, double *x, double *y, double *w, double *h);
 double henge_tl_app_screen_height(void);
+/* Top-level visible titled windows (browser windows & popups), sorted by creation order (windowNumber): a retained
+   NSArray of dictionaries with "number" (NSNumber), "title" (NSString), "key" (BOOL), "closable" (BOOL). Main thread. */
+const void *henge_tl_app_top_windows(void);
+/* Brings the window with window_number to the front as key/main window (scheduled on the app's main run loop). */
+void henge_tl_app_focus_window(long window_number);
+/* Requests closing the window with window_number via performClose: (scheduled on the app's main run loop). */
+void henge_tl_app_close_window(long window_number);
 /* Input in screen points, origin at the bottom left. type is AppKit's NSEventType (1 left down, 2 left up, 5 moved,
    6 left dragged, 3/4 right down/up); phase is NSEventPhase; flags AppKit's modifier flags. */
 void henge_tl_app_mouse(int type, double x, double y, int clicks, unsigned long flags);
