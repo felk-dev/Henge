@@ -3181,7 +3181,10 @@ static void *room_place_prot(size_t len, int prot) {
                 at = map = c;
                 if (!g_room_pools) g_room_pools = c;
                 room_use(c, len);
-            } else if (room_held(c + len / 2, len / 2) && room_unused(c + len / 2, len / 2)) {
+            } else if (!slack && room_held(c + len / 2, len / 2) && room_unused(c + len / 2, len / 2)) {
+                /* Only Oilpan's exact 32 GB over-reservation (slack == 0) uses the upper-half-only trick; a V8
+                   sandbox request (with 4 GB alignment slack) needs its full range and must not steal Oilpan's
+                   [0x7c..0x80) 16 GB hold when Electron initializes V8 before Oilpan. */
                 at = c, map = c + len / 2, maplen = len / 2; /* only the upper half: the lower stays for others */
                 room_use(map, maplen);
                 if (g_room_nspare < 4) g_room_spare[g_room_nspare++] = (TlRoomUse){c + len * 5 / 8, len / 4};
@@ -3194,7 +3197,9 @@ static void *room_place_prot(size_t len, int prot) {
         }
     } else {
         for (uint8_t *c = first; c + len <= hi && !at; c += align)
-            if (room_held(c, len) && room_unused(c, len)) {
+            /* Keep the lone 16 GB hold free for Oilpan until its upper-half reservation has established spare room,
+               so a V8 sandbox probe (16 GB + 4 GB slack) steps down to the 8 GB slot at [0x78..0x7a). */
+            if (!(slack && !g_room_nspare && len == ((size_t)16 << 30)) && room_held(c, len) && room_unused(c, len)) {
                 at = map = c;
                 room_use(c, len);
             }
