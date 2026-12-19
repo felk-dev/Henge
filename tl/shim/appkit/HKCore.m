@@ -62,8 +62,10 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
 - (BOOL)performKeyEquivalent:(NSEvent *)event { return NO; }
 - (void)interpretKeyEvents:(NSArray<NSEvent *> *)events {
     id ctx = [self respondsToSelector:@selector(inputContext)] ? [(id)self inputContext] : nil;
-    for (NSEvent *e in events)
+    for (NSEvent *e in events) {
         if (ctx) ((BOOL(*)(id, SEL, id))objc_msgSend)(ctx, @selector(handleEvent:), e);
+        else hk_interpret_key_event(self, e, NO);
+    }
 }
 - (void)doCommandBySelector:(SEL)selector {
     if (![self tryToPerform:selector with:nil]) [self noResponderFor:selector];

@@ -709,6 +709,7 @@ id hk_font_adopt(id obj);
 - (void)invalidateCharacterCoordinates;
 @end
 void hk_on_discard_marked_text(void (*cb)(void));
+BOOL hk_interpret_key_event(id target, NSEvent *event, BOOL use_replacement_range);
 
 @interface NSCell : HKShimObject <NSCopying>
 - (instancetype)initTextCell:(NSString *)string;

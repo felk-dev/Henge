@@ -1177,23 +1177,41 @@ static BOOL printable(NSString *s) {
     return c >= 0x20 && c != 0x7F && !(c >= 0xF700 && c <= 0xF8FF);
 }
 
-- (BOOL)handleEvent:(NSEvent *)event {
-    if (event.type != NSEventTypeKeyDown) return NO;
-    id client = _client;
-    if (!client) return NO;
+BOOL hk_interpret_key_event(id target, NSEvent *event, BOOL use_replacement_range) {
+    if (event.type != NSEventTypeKeyDown || !target) return NO;
     SEL command = command_for(event);
     if (command) {
-        if ([client respondsToSelector:@selector(doCommandBySelector:)]) [client doCommandBySelector:command];
-        else if ([client respondsToSelector:@selector(tryToPerform:with:)]) [client tryToPerform:command with:nil];
+        if ([target respondsToSelector:@selector(doCommandBySelector:)]) [target doCommandBySelector:command];
+        else if ([target respondsToSelector:@selector(tryToPerform:with:)]) [target tryToPerform:command with:nil];
         return YES;
     }
     if (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) return NO;
     NSString *text = event.characters;
     if (!printable(text)) return NO;
-    if ([client respondsToSelector:@selector(insertText:replacementRange:)]) [client insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
-    else if ([client respondsToSelector:@selector(insertText:)]) [client insertText:text];
-    else return NO;
-    return YES;
+    if (use_replacement_range) {
+        if ([target respondsToSelector:@selector(insertText:replacementRange:)]) {
+            [target insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+            return YES;
+        }
+        if ([target respondsToSelector:@selector(insertText:)]) {
+            [target insertText:text];
+            return YES;
+        }
+        return NO;
+    }
+    if ([target respondsToSelector:@selector(insertText:)]) {
+        [target insertText:text];
+        return YES;
+    }
+    if ([target respondsToSelector:@selector(insertText:replacementRange:)]) {
+        [target insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+        return YES;
+    }
+    return NO;
+}
+
+- (BOOL)handleEvent:(NSEvent *)event {
+    return hk_interpret_key_event(_client, event, YES);
 }
 @end
 
