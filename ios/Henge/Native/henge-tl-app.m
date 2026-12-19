@@ -159,9 +159,47 @@ void henge_tl_app_set_screen(double width, double height, double scale) {
 void henge_tl_app_on_change(void (*callback)(void)) { g_changed = callback; }
 void henge_tl_app_on_discard_marked_text(void (*callback)(void)) { g_discard_marked = callback; }
 
+static __weak id g_last_marked_client;
+static NSString *g_last_marked_text;
+static __weak id g_discarded_client;
+static NSString *g_discarded_marked;
+
+static void clear_ime_tracking(void) {
+    g_last_marked_client = nil;
+    g_last_marked_text = nil;
+    g_discarded_client = nil;
+    g_discarded_marked = nil;
+}
+
+static long range_loc_log(NSRange r) {
+    return r.location == NSNotFound ? -1L : (long)r.location;
+}
+
+static void client_query_state(id client, BOOL *out_hm, NSRange *out_sel, NSRange *out_mrk) {
+    if (out_hm) *out_hm = NO;
+    if (out_sel) *out_sel = NSMakeRange(NSNotFound, 0);
+    if (out_mrk) *out_mrk = NSMakeRange(NSNotFound, 0);
+    if (!client) return;
+    if (out_hm) {
+        SEL hm = NSSelectorFromString(@"hasMarkedText");
+        if ([client respondsToSelector:hm])
+            *out_hm = ((BOOL (*)(id, SEL))objc_msgSend)(client, hm);
+    }
+    if (out_sel) {
+        SEL sr = NSSelectorFromString(@"selectedRange");
+        if ([client respondsToSelector:sr])
+            *out_sel = ((NSRange (*)(id, SEL))objc_msgSend)(client, sr);
+    }
+    if (out_mrk) {
+        SEL mr = NSSelectorFromString(@"markedRange");
+        if ([client respondsToSelector:mr])
+            *out_mrk = ((NSRange (*)(id, SEL))objc_msgSend)(client, mr);
+    }
+}
+
 static void ime_diag(const char *fmt, ...) {
     static int count;
-    if (count >= 80) return;
+    if (count >= 160) return;
     count++;
     va_list ap;
     va_start(ap, fmt);
@@ -176,13 +214,24 @@ static id active_text_client(void);
 static void on_discard_marked(void) {
     id client = active_text_client();
     BOOL hasMarked = NO;
-    if (client) {
-        SEL hm = NSSelectorFromString(@"hasMarkedText");
-        if ([client respondsToSelector:hm])
-            hasMarked = ((BOOL (*)(id, SEL))objc_msgSend)(client, hm);
+    NSRange sel = NSMakeRange(NSNotFound, 0);
+    NSRange mrk = NSMakeRange(NSNotFound, 0);
+    client_query_state(client, &hasMarked, &sel, &mrk);
+    BOOL sameClient = (client != nil && client == g_last_marked_client && g_last_marked_text.length > 0);
+    unsigned long lastLen = (unsigned long)g_last_marked_text.length;
+    if (sameClient) {
+        g_discarded_client = client;
+        g_discarded_marked = g_last_marked_text;
+    } else {
+        if (g_discard_marked) g_discard_marked();
+        if (!client || client != g_last_marked_client)
+            clear_ime_tracking();
     }
-    ime_diag("discard cls=%s hasMarked=%d", client ? object_getClassName(client) : "(nil)", hasMarked ? 1 : 0);
-    if (g_discard_marked) g_discard_marked();
+    ime_diag("discard cls=%s hm=%d sel=(%ld,%lu) mrk=(%ld,%lu) lastLen=%lu reset=%d",
+             client ? object_getClassName(client) : "(nil)", hasMarked ? 1 : 0,
+             range_loc_log(sel), (unsigned long)sel.length,
+             range_loc_log(mrk), (unsigned long)mrk.length,
+             lastLen, sameClient ? 0 : 1);
 }
 
 #if !TARGET_OS_OSX
@@ -477,6 +526,20 @@ static BOOL client_committed_prev_range(id client, NSString *prev, NSRange *out_
     return YES;
 }
 
+static NSString *match_committed_prev(id client, NSString *prev, NSRange *out_stale) {
+    if (prev.length && client_committed_prev_range(client, prev, out_stale))
+        return prev;
+    NSString *disc = (client && client == g_discarded_client) ? g_discarded_marked : nil;
+    if (disc.length && (!prev || ![disc isEqualToString:prev]) &&
+        client_committed_prev_range(client, disc, out_stale))
+        return disc;
+    NSString *last = (client && client == g_last_marked_client) ? g_last_marked_text : nil;
+    if (last.length && (!prev || ![last isEqualToString:prev]) && (!disc || ![last isEqualToString:disc]) &&
+        client_committed_prev_range(client, last, out_stale))
+        return last;
+    return nil;
+}
+
 void henge_tl_app_insert_text(const char *utf8, const char *prev_marked) {
     if (!utf8 || !*utf8) return;
     NSString *s = [NSString stringWithUTF8String:utf8];
@@ -485,29 +548,57 @@ void henge_tl_app_insert_text(const char *utf8, const char *prev_marked) {
     log_ime_client_once(client);
     SEL sel = NSSelectorFromString(@"insertText:replacementRange:");
     if (client && [client respondsToSelector:sel]) {
+        BOOL hm0 = NO, hm1 = NO;
+        NSRange sel0 = NSMakeRange(NSNotFound, 0), mrk0 = NSMakeRange(NSNotFound, 0);
+        NSRange sel1 = NSMakeRange(NSNotFound, 0), mrk1 = NSMakeRange(NSNotFound, 0);
+        client_query_state(client, &hm0, &sel0, &mrk0);
         NSRange repl = NSMakeRange(NSNotFound, 0);
         NSString *prev = (prev_marked && *prev_marked) ? [NSString stringWithUTF8String:prev_marked] : nil;
+        unsigned long pLen = (unsigned long)prev.length;
+        unsigned long dLen = (unsigned long)((client == g_discarded_client) ? g_discarded_marked.length : 0);
         NSRange stale = NSMakeRange(NSNotFound, 0);
-        if (client_committed_prev_range(client, prev, &stale)) {
-            if ([s isEqualToString:prev]) {
-                ime_diag("insert skip-dup cls=%s prevLen=%lu sLen=%lu stale=(%lu,%lu)",
-                         object_getClassName(client), (unsigned long)prev.length, (unsigned long)s.length,
-                         (unsigned long)stale.location, (unsigned long)stale.length);
-                return;
-            } else if ([s hasPrefix:prev]) {
-                s = [s substringFromIndex:prev.length];
-                ime_diag("insert strip-prefix cls=%s prevLen=%lu remLen=%lu stale=(%lu,%lu)",
-                         object_getClassName(client), (unsigned long)prev.length, (unsigned long)s.length,
-                         (unsigned long)stale.location, (unsigned long)stale.length);
-                if (!s.length) return;
+        NSString *matched = match_committed_prev(client, prev, &stale);
+        const char *act = "direct";
+        if (matched) {
+            if ([s isEqualToString:matched]) {
+                if (stale.length == matched.length) {
+                    clear_ime_tracking();
+                    ime_diag("ins cls=%s hm=%d sel=(%ld,%lu) mrk=(%ld,%lu) sLen=%lu pLen=%lu dLen=%lu act=skip-dup",
+                             object_getClassName(client), hm0 ? 1 : 0,
+                             range_loc_log(sel0), (unsigned long)sel0.length,
+                             range_loc_log(mrk0), (unsigned long)mrk0.length,
+                             (unsigned long)s.length, pLen, dLen);
+                    return;
+                }
+                repl = stale;
+                act = "replace-eq-sel";
+            } else if ([s hasPrefix:matched] && stale.length == matched.length) {
+                s = [s substringFromIndex:matched.length];
+                act = "strip-prefix";
+                if (!s.length) {
+                    clear_ime_tracking();
+                    ime_diag("ins cls=%s hm=%d sel=(%ld,%lu) mrk=(%ld,%lu) sLen=0 pLen=%lu dLen=%lu act=strip-prefix",
+                             object_getClassName(client), hm0 ? 1 : 0,
+                             range_loc_log(sel0), (unsigned long)sel0.length,
+                             range_loc_log(mrk0), (unsigned long)mrk0.length,
+                             pLen, dLen);
+                    return;
+                }
             } else {
                 repl = stale;
-                ime_diag("insert replace-stale cls=%s prevLen=%lu sLen=%lu repl=(%lu,%lu)",
-                         object_getClassName(client), (unsigned long)prev.length, (unsigned long)s.length,
-                         (unsigned long)repl.location, (unsigned long)repl.length);
+                act = "replace-stale";
             }
         }
         ((void (*)(id, SEL, id, NSRange))objc_msgSend)(client, sel, s, repl);
+        clear_ime_tracking();
+        client_query_state(client, &hm1, &sel1, &mrk1);
+        ime_diag("ins cls=%s hm=%d->%d sel=(%ld,%lu)->(%ld,%lu) mrk=(%ld,%lu) sLen=%lu pLen=%lu dLen=%lu act=%s repl=(%ld,%lu)",
+                 object_getClassName(client), hm0 ? 1 : 0, hm1 ? 1 : 0,
+                 range_loc_log(sel0), (unsigned long)sel0.length,
+                 range_loc_log(sel1), (unsigned long)sel1.length,
+                 range_loc_log(mrk1), (unsigned long)mrk1.length,
+                 (unsigned long)s.length, pLen, dLen, act,
+                 range_loc_log(repl), (unsigned long)repl.length);
         return;
     }
     henge_tl_app_key(1, 0, utf8, 0);
@@ -521,20 +612,40 @@ void henge_tl_app_set_marked_text(const char *utf8, int sel_loc, int sel_len, co
     if (!client || ![client respondsToSelector:sel]) return;
     NSString *s = utf8 ? [NSString stringWithUTF8String:utf8] : @"";
     if (!s) s = @"";
+    BOOL hm0 = NO, hm1 = NO;
+    NSRange sel0 = NSMakeRange(NSNotFound, 0), sel1 = NSMakeRange(NSNotFound, 0);
+    client_query_state(client, &hm0, &sel0, NULL);
     NSRange repl = NSMakeRange(NSNotFound, 0);
     NSString *prev = (prev_marked && *prev_marked) ? [NSString stringWithUTF8String:prev_marked] : nil;
+    unsigned long pLen = (unsigned long)prev.length;
+    unsigned long dLen = (unsigned long)((client == g_discarded_client) ? g_discarded_marked.length : 0);
     NSRange stale = NSMakeRange(NSNotFound, 0);
-    if (client_committed_prev_range(client, prev, &stale)) {
+    const char *act = "direct";
+    if (match_committed_prev(client, prev, &stale)) {
         repl = stale;
-        ime_diag("setMarked replace-stale cls=%s prevLen=%lu sLen=%lu repl=(%lu,%lu)",
-                 object_getClassName(client), (unsigned long)prev.length, (unsigned long)s.length,
-                 (unsigned long)repl.location, (unsigned long)repl.length);
+        act = "replace-stale";
     }
     NSInteger len_total = (NSInteger)s.length;
     NSInteger loc = sel_loc < 0 ? len_total : (sel_loc > len_total ? len_total : sel_loc);
     NSInteger len = sel_len < 0 ? 0 : (loc + sel_len > len_total ? len_total - loc : sel_len);
     ((void (*)(id, SEL, id, NSRange, NSRange))objc_msgSend)(
         client, sel, s, NSMakeRange((NSUInteger)loc, (NSUInteger)len), repl);
+    if (s.length > 0) {
+        g_last_marked_client = client;
+        g_last_marked_text = [s copy];
+    } else {
+        g_last_marked_client = nil;
+        g_last_marked_text = nil;
+    }
+    g_discarded_client = nil;
+    g_discarded_marked = nil;
+    client_query_state(client, &hm1, &sel1, NULL);
+    ime_diag("mrk cls=%s hm=%d->%d sel=(%ld,%lu)->(%ld,%lu) sLen=%lu pLen=%lu dLen=%lu act=%s repl=(%ld,%lu)",
+             object_getClassName(client), hm0 ? 1 : 0, hm1 ? 1 : 0,
+             range_loc_log(sel0), (unsigned long)sel0.length,
+             range_loc_log(sel1), (unsigned long)sel1.length,
+             (unsigned long)s.length, pLen, dLen, act,
+             range_loc_log(repl), (unsigned long)repl.length);
 }
 
 void henge_tl_app_unmark_text(void) {
@@ -542,9 +653,11 @@ void henge_tl_app_unmark_text(void) {
     SEL sel = NSSelectorFromString(@"unmarkText");
     if (client && [client respondsToSelector:sel])
         ((void (*)(id, SEL))objc_msgSend)(client, sel);
+    clear_ime_tracking();
 }
 
 void henge_tl_app_key_sync(int down, unsigned short keycode, const char *chars, unsigned long flags) {
+    if (down) clear_ime_tracking();
     NSWindow *w = NSApp.keyWindow ?: shown().lastObject;
     if (!w || !NSApp) return;
     @autoreleasepool {
